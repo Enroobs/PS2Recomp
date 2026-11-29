@@ -542,6 +542,8 @@ namespace GSMem
 
     // Shares swizzle, VRAM wrapping, and lane extraction with the direct reads.
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
+    // Same as ReadTexture for (x[i], y[i]), i = 0..3 in that order (so the cache sees the same accesses), in one call.
+    void ReadTexture4(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, const u32 x[4], const u32 y[4], u32 out[4]);
 
 	void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 	void WriteZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);

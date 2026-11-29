@@ -255,6 +255,40 @@ namespace GSMem
         }
     }
 
+    namespace
+    {
+        template <PixelStorageMode Mode, class Table>
+        inline void ReadTexture4As(const Table& table, TexturePageCache& cache, const u8* data, u32 bp, u32 bw,
+                                   const u32 x[4], const u32 y[4], u32 out[4])
+        {
+            for (u32 i = 0; i < 4u; ++i)
+                out[i] = PixelStorageTraits<Mode>::Read(table, data, bp, bw, x[i], y[i], &cache);
+        }
+    }
+
+    void ReadTexture4(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, const u32 x[4], const u32 y[4], u32 out[4])
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: return ReadTexture4As<C32>(PageTableC32, cache, data, bp, bw, x, y, out);
+        case C24: return ReadTexture4As<C24>(PageTableC32, cache, data, bp, bw, x, y, out);
+        case C16: return ReadTexture4As<C16>(PageTableC16, cache, data, bp, bw, x, y, out);
+        case C16S: return ReadTexture4As<C16S>(PageTableC16S, cache, data, bp, bw, x, y, out);
+        case P8: return ReadTexture4As<P8>(PageTableP8, cache, data, bp, bw, x, y, out);
+        case P4: return ReadTexture4As<P4>(PageTableP4, cache, data, bp, bw, x, y, out);
+        case P8H: return ReadTexture4As<P8H>(PageTableC32, cache, data, bp, bw, x, y, out);
+        case P4HL: return ReadTexture4As<P4HL>(PageTableC32, cache, data, bp, bw, x, y, out);
+        case P4HH: return ReadTexture4As<P4HH>(PageTableC32, cache, data, bp, bw, x, y, out);
+        case Z32: return ReadTexture4As<Z32>(PageTableZ32, cache, data, bp, bw, x, y, out);
+        case Z24: return ReadTexture4As<Z24>(PageTableZ32, cache, data, bp, bw, x, y, out);
+        case Z16: return ReadTexture4As<Z16>(PageTableZ16, cache, data, bp, bw, x, y, out);
+        case Z16S: return ReadTexture4As<Z16S>(PageTableZ16S, cache, data, bp, bw, x, y, out);
+        default:
+            out[0] = out[1] = out[2] = out[3] = 0u;
+            return;
+        }
+    }
+
     void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
         PixelStorageTraits<C32>::Write(PageTableC32, data, bp, bw, x, y, value);

@@ -734,6 +734,37 @@ void register_code_generator_tests()
                  "multiple resume pcs should register to the same owner wrapper");
     });
 
+    tc.Run("exact syscall stub wins over overlapping resume owner", [](TestCase &t) {
+        Function owner;
+        owner.name = "overlapping_owner";
+        owner.start = 0x7000;
+        owner.end = 0x7010;
+        owner.isRecompiled = true;
+        owner.isStub = false;
+
+        Function syscallStub;
+        syscallStub.name = "sceSifSetDma";
+        syscallStub.start = 0x7008;
+        syscallStub.end = 0x7010;
+        syscallStub.isRecompiled = false;
+        syscallStub.isStub = true;
+
+        CodeGenerator gen({}, {});
+        gen.setRenamedFunctions({
+            {0x7000u, "overlapping_owner_0x7000"},
+            {0x7008u, "sceSifSetDma_0x7008"}
+        });
+        gen.setResumeEntryTargets({{0x7000u, {0x7008u}}});
+
+        std::string registration = gen.generateFunctionRegistration({owner, syscallStub}, {});
+        printGeneratedCode("exact syscall stub wins over overlapping resume owner", registration);
+
+        t.IsTrue(registration.find("g_ps2RecompiledFunctionTable[2] = sceSifSetDma_0x7008; // 0x7008") != std::string::npos,
+                 "exact syscall stub entry should override an overlapping owner's resume label");
+        t.IsTrue(registration.find("g_ps2RecompiledFunctionTable[2] = overlapping_owner_0x7000; // 0x7008") == std::string::npos,
+                 "overlapping owner must not steal an exact syscall stub entry");
+    });
+
     tc.Run("configured internal guest handlers register to their owner wrapper", [](TestCase &t) {
         Function owner;
         owner.name = "sdk_bootstrap_owner";
@@ -2035,6 +2066,16 @@ void register_code_generator_tests()
                      "VRXOR should keep the LFSR comment on its own line");
         });
 
+        tc.Run("PROT3W generation uses the xyz-only rotation helper", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction inst{};
+            inst.rd = 15;
+            inst.rt = 13;
+            const std::string generated = gen.translatePROT3W(inst);
+            t.Equals(generated, std::string("SET_GPR_VEC(ctx, 15, PS2_PROT3W(GPR_VEC(ctx, 13)));"),
+                     "PROT3W must not emit the old four-lane rotation");
+        });
+
         tc.Run("resolveStubTarget allows leading underscore alias", [](TestCase &t) {
             t.Equals(PS2Recompiler::resolveStubTarget("_rand"), StubTarget::Stub,
                      "_rand should resolve via rand stub alias");
@@ -2043,6 +2084,48 @@ void register_code_generator_tests()
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
         });
+
+        tc.Run("Scalar MOVN and MOVZ preserve the destination upper 64 bits", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction inst{};
+            inst.rs = 15; inst.rt = 14; inst.rd = 16;
+            inst.function = SPECIAL_MOVZ;
+            t.Equals(gen.translateSpecialInstruction(inst),
+                     std::string("if (GPR_U64(ctx, 14) == 0) SET_GPR_U64(ctx, 16, GPR_U64(ctx, 15));"),
+                     "MOVZ must not replace all four destination words");
+            inst.function = SPECIAL_MOVN;
+            t.Equals(gen.translateSpecialInstruction(inst),
+                     std::string("if (GPR_U64(ctx, 14) != 0) SET_GPR_U64(ctx, 16, GPR_U64(ctx, 15));"),
+                     "MOVN must not replace all four destination words");
+        });
+
+        tc.Run("EE CVT.W.S uses bounded truncation independent of host rounding", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction inst{};
+            inst.rs = COP1_S;
+            inst.function = COP1_S_CVT_W;
+            inst.rd = 12;
+            inst.sa = 0;
+            const auto output = gen.translateFPUInstruction(inst);
+            t.Equals(output, std::string("{ uint32_t inputBits; std::memcpy(&inputBits, &ctx->f[12], sizeof(inputBits)); uint32_t resultBits; if ((inputBits & 0x7FFFFFFFu) >= 0x4F000000u) { resultBits = (inputBits & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu; } else { int32_t truncated = static_cast<int32_t>(ctx->f[12]); std::memcpy(&resultBits, &truncated, sizeof(resultBits)); } std::memcpy(&ctx->f[0], &resultBits, sizeof(resultBits)); }"),
+                     "EE conversion must truncate only in-range finite inputs and saturate other raw magnitudes by sign");
+            inst.rd = 31;
+            inst.sa = 31;
+            const auto alias = gen.translateFPUInstruction(inst);
+            t.IsTrue(alias.find("&ctx->f[31]") != std::string::npos && alias.find("FPU_CVT_W_S") == std::string::npos,
+                     "Aliased source/destination must use the corrected conversion, not host nearbyint");
+        });
+
+        tc.Run("PMFHL.LW packs both primary and secondary result words", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction inst{};
+            inst.rd = 1;
+            inst.sa = PMFHL_LW;
+            t.Equals(gen.translatePMFHLInstruction(inst),
+                     std::string("SET_GPR_VEC(ctx, 1, _mm_set_epi32(static_cast<int32_t>(ctx->hi1), static_cast<int32_t>(ctx->lo1), static_cast<int32_t>(ctx->hi), static_cast<int32_t>(ctx->lo)));"),
+                     "PMFHL.LW must reconstruct the complete primary product and independent secondary words");
+        });
+
     
     });
 }

@@ -31,10 +31,16 @@ namespace ps2x::iop
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+        // Raw SIF DMA already staged these bytes in private IOP RAM.
+        [[nodiscard]] RpcResult handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source);
+        [[nodiscard]] bool hasEmulatedRpcServer(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
+        [[nodiscard]] bool receiveSifCommand(const void *packet, size_t size);
 
         // Physical IOP RAM access shared by the emulator, SIF DMA, and HLE services. Addresses are IOP addresses.
         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] uint32_t allocateMemoryHigh(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] ModuleLoadResult loadModuleIopBuffer(uint32_t address, const void *arguments=nullptr, uint32_t argumentSize=0u);
         [[nodiscard]] bool freeMemory(uint32_t address);
         [[nodiscard]] bool readMemory(uint32_t address, void *destination, size_t size) const;
         [[nodiscard]] bool writeMemory(uint32_t address, const void *source, size_t size);
@@ -42,6 +48,9 @@ namespace ps2x::iop
         [[nodiscard]] bool isMemoryRange(uint32_t address, size_t size) const;
 
         [[nodiscard]] DebugSnapshot debugSnapshot() const;
+        // One line per IOP thread. Walks live kernel state: call only while the emulation thread is
+        // stopped (e.g. the probe summary after the game thread joined), never from the UI thread.
+        [[nodiscard]] std::vector<std::string> debugThreadReport() const;
 
     private:
         class Impl;

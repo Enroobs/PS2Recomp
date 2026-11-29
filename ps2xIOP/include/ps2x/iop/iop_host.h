@@ -1,10 +1,12 @@
 #pragma once
 
 #include "ps2x/iop/iop_types.h"
+#include "ps2x/iop/iop_pad.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -97,6 +99,9 @@ namespace ps2x::iop
         virtual void audioCommand(uint32_t sid, uint32_t function, GuestBuffer send, GuestBuffer receive) = 0;
 
         virtual std::string hostPath(HostPathKind kind) const = 0;
+        // nullopt: use the standalone IOP disc backend. A host-owned catalog
+        // returns true/false so failed mapped reads cannot fall back to another disc.
+        virtual std::optional<bool> readDiscSectors(uint32_t, uint32_t, void *, size_t) { return std::nullopt; }
         virtual std::string translateGuestPath(std::string_view path) const = 0;
         virtual uint64_t openHostFile(std::string_view path) = 0;
         virtual bool hostFileSize(uint64_t handle, uint64_t &size) const = 0;
@@ -108,6 +113,10 @@ namespace ps2x::iop
         virtual void closeHostFile(uint64_t handle) = 0;
 
         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
+
+        // Physical SIO2 controllers; a host without input leaves the port absent.
+        virtual bool readPad(uint32_t, PadInputState &state) { state = {}; return false; }
+        virtual void padVibration(uint32_t, uint8_t, uint8_t) {}
 
         virtual bool hasGuestFunction(uint32_t address) const = 0;
         virtual bool invokeGuestFunction(uint64_t callToken,

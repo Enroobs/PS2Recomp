@@ -33,6 +33,9 @@ add_library(ps2_test_lib STATIC
     src/ps2_vu_tests.cpp
     src/ps2_gs_tests.cpp
     src/ps2_iop_tests.cpp
+    src/ps2_iop_spu2_tests.cpp
+    src/ps2_iop_rpc_loopstack_tests.cpp
+    src/ps2_iop_alloc_sif_tests.cpp
     src/ps2_sif_rpc_tests.cpp
     src/ps2_sif_dma_tests.cpp
     src/ps2_recompiler_tests.cpp
@@ -64,7 +67,56 @@ add_executable(ps2x_tests
     $<TARGET_OBJECTS:ps2_test_function_table>
 )
 
+# Regression tests that build without any game code. The project also has about fifty regression
+# targets that link recompiled Ape Escape 3 functions; those sources are derived from the game and are
+# not part of this repository.
+add_executable(ps2x_stack_regression
+    src/async_stack_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+target_link_libraries(ps2x_stack_regression PRIVATE ps2_runtime)
+
+add_executable(ae3_prot3w_regression src/ae3_prot3w_regression.cpp)
+target_link_libraries(ae3_prot3w_regression PRIVATE ps2_runtime)
+
+add_executable(ae3_missing_irq_regression src/ae3_missing_irq_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+target_link_libraries(ae3_missing_irq_regression PRIVATE ps2_runtime)
+target_compile_features(ae3_missing_irq_regression PRIVATE cxx_std_20)
+
+add_executable(ps2x_dispatch_yield_regression src/ps2x_dispatch_yield_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+target_link_libraries(ps2x_dispatch_yield_regression PRIVATE ps2_runtime)
+target_compile_features(ps2x_dispatch_yield_regression PRIVATE cxx_std_20)
+
+add_executable(ae3_host_memory_card_regression src/ae3_host_memory_card_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+target_link_libraries(ae3_host_memory_card_regression PRIVATE ps2_runtime)
+target_compile_features(ae3_host_memory_card_regression PRIVATE cxx_std_20)
+
+foreach(ae3_test IN ITEMS ps2x_stack_regression ae3_prot3w_regression)
+    if(MSVC)
+        target_link_options(${ae3_test} PRIVATE /STACK:8388608)
+    endif()
+    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+        ps2x_stage_ffmpeg_runtime_dlls(${ae3_test})
+    endif()
+endforeach()
+foreach(ae3_test IN ITEMS ae3_missing_irq_regression ps2x_dispatch_yield_regression
+        ae3_host_memory_card_regression)
+    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+        ps2x_stage_ffmpeg_runtime_dlls(${ae3_test})
+    endif()
+endforeach()
+add_subdirectory(${CMAKE_SOURCE_DIR}/compat/ae3_iop_responder
+    ${CMAKE_CURRENT_BINARY_DIR}/ae3_legacy_iop)
+
 option(PRINT_GENERATED_CODE "Print generated code in tests" OFF)
+add_executable(ps2_pad_backend_tests src/ps2_pad_backend_tests.cpp
+    ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/ps2_pad.cpp)
+target_include_directories(ps2_pad_backend_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
+    $<TARGET_PROPERTY:raylib,INTERFACE_INCLUDE_DIRECTORIES>)
+target_compile_features(ps2_pad_backend_tests PRIVATE cxx_std_20)
 if(PRINT_GENERATED_CODE)
 
     target_compile_definitions(ps2x_tests PRIVATE PRINT_GENERATED_CODE)

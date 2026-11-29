@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // LoadLibraryExW / GetProcAddress for the optional GPU backend DLL (PS2X_GS_BACKEND=gpu)
+#endif
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
@@ -6,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <sstream>
@@ -105,8 +115,463 @@ namespace
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------
+// GS render thread (opt-in: PS2X_GS_THREAD=1).
+//
+// A GSRasterBackend proxy that wraps the unchanged GSCpuBackend and runs its VRAM-changing work (draws, CLUT loads,
+// transfers, image uploads, texture flushes, clears, VRAM pokes) on one worker thread, in exactly the order the GS
+// front end issued it. The front end itself (tag parsing, registers, CSR/SIGLBLID, FINISH/SIGNAL/LABEL, counters)
+// stays on the emulation thread, so every guest-visible value changes at the same guest instant as before. Every call
+// that reads backend state (local->host bytes, VRAM reads/snapshots, transfer snapshots, presentation, reset) first
+// waits until all earlier work has run, so it sees exactly what the synchronous backend would have produced.
+// Image payloads are copied when queued (callers pass RDRAM, arbiter or stack buffers). A worker exception stops
+// further work and is re-thrown on the emulation thread at its next GS call, as an inline throw would have been.
+// Defined here (not in a header) so no game-facing class layout changes.
+// ---------------------------------------------------------------------------------------------------------------
+#if !defined(PLATFORM_VITA)
+#define PS2X_HAS_GS_RENDER_THREAD 1
+#include <condition_variable>
+#include <exception>
+#include <thread>
+#include <type_traits>
+
+namespace
+{
+    class GSThreadedBackend final : public GSRasterBackend
+    {
+    public:
+        explicit GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner) : m_inner(std::move(inner)) {}
+
+        ~GSThreadedBackend() override
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+            }
+            m_workCv.notify_all();
+            m_spaceCv.notify_all();
+            if (m_worker.joinable())
+                m_worker.join();
+        }
+
+        void Initialize(uint8_t *vram, uint32_t vramSize) override
+        {
+            drain();
+            m_inner->Initialize(vram, vramSize);
+            m_vram = vram;
+            if (vram && !m_worker.joinable())
+                m_worker = std::thread([this] { workerLoop(); });
+        }
+
+        void Reset() override
+        {
+            drain();
+            m_inner->Reset();
+        }
+
+        void Submit(const GSPrimitiveBatch &batch) override { push(Op::Submit, &batch, sizeof(batch)); }
+
+        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
+        {
+            const ClutArgs args{tex0, texclut};
+            push(Op::LoadClut, &args, sizeof(args));
+        }
+
+        void BeginTransfer(const GSTransferCommand &command) override { push(Op::BeginTransfer, &command, sizeof(command)); }
+
+        void UploadImage(const uint8_t *data, uint32_t sizeBytes) override
+        {
+            if (!data)
+                sizeBytes = 0u;
+            push(Op::UploadImage, data, sizeBytes, data == nullptr ? 1u : 0u);
+        }
+
+        void Flush() override { push(Op::Flush, nullptr, 0u); }
+        void TextureFlush() override { push(Op::TextureFlush, nullptr, 0u); }
+
+        void Sync(GSSyncReason reason) override
+        {
+            // Readback-type syncs need all earlier work done; Finish/Presentation only keep their place in the order.
+            if (reason == GSSyncReason::LocalToHost || reason == GSSyncReason::DebugReadback || reason == GSSyncReason::Reset)
+            {
+                drain();
+                m_inner->Sync(reason);
+                return;
+            }
+            const uint32_t value = static_cast<uint32_t>(reason);
+            push(Op::Sync, &value, sizeof(value));
+        }
+
+        PresentationFrame Present(const GSPresentationRequest &request) override
+        {
+            // Main (presentation) thread: never let a worker failure take it down; the emulation thread reports it.
+            if (!drainNoThrow())
+                return PresentationFrame{};
+            return m_inner->Present(request);
+        }
+
+        bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
+        {
+            const ClearArgs args{context, rgba};
+            push(Op::ClearFramebuffer, &args, sizeof(args));
+            // Same result GSCpuBackend::ClearFramebuffer computes from its arguments.
+            const uint32_t psm = context.frame.psm;
+            return m_vram && context.frame.fbw != 0u &&
+                   (psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S);
+        }
+
+        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override
+        {
+            drain();
+            return m_inner->ConsumeLocalToHostBytes(dst, maxBytes);
+        }
+
+        uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
+        {
+            drain();
+            return m_inner->ReadVram(psm, base, bw, x, y);
+        }
+
+        void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
+        {
+            const WriteArgs args{psm, base, bw, x, y, value};
+            push(Op::WriteVram, &args, sizeof(args));
+        }
+
+        void SnapshotVram(std::vector<uint8_t> &out) const override
+        {
+            drain();
+            m_inner->SnapshotVram(out);
+        }
+
+        GSTransferSnapshot GetTransferSnapshot() const override
+        {
+            drain();
+            return m_inner->GetTransferSnapshot();
+        }
+
+    private:
+        enum class Op : uint32_t
+        {
+            Submit,
+            LoadClut,
+            BeginTransfer,
+            UploadImage,
+            Flush,
+            TextureFlush,
+            Sync,
+            ClearFramebuffer,
+            WriteVram,
+        };
+        struct ClutArgs
+        {
+            GSTex0Reg tex0;
+            GSTexClutReg texclut;
+        };
+        struct ClearArgs
+        {
+            GSContext context;
+            uint32_t rgba;
+        };
+        struct WriteArgs
+        {
+            uint32_t psm, base, bw, x, y, value;
+        };
+        struct RecordHeader
+        {
+            Op op;
+            uint32_t size;
+            uint32_t flags; // UploadImage: 1 = original data pointer was null
+            uint32_t pad;
+        };
+        static_assert(std::is_trivially_copyable_v<GSPrimitiveBatch>);
+        static_assert(std::is_trivially_copyable_v<ClutArgs>);
+        static_assert(std::is_trivially_copyable_v<GSTransferCommand>);
+        static_assert(std::is_trivially_copyable_v<ClearArgs>);
+        static constexpr size_t kAlign = 16u;
+        static constexpr size_t kMaxPendingBytes = 64u * 1024u * 1024u; // backpressure: producer waits above this
+
+        static size_t alignUp(size_t v) { return (v + kAlign - 1u) & ~(kAlign - 1u); }
+
+        void push(Op op, const void *payload, uint32_t size, uint32_t flags = 0u)
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            rethrowIfFailedLocked();
+            if (!m_worker.joinable())
+            {
+                // Not started yet (before Initialize): run inline, exactly like the plain backend.
+                lock.unlock();
+                execute(op, static_cast<const uint8_t *>(payload), size, flags);
+                return;
+            }
+            m_spaceCv.wait(lock, [&] { return m_pendingBytes < kMaxPendingBytes || m_stop || m_error; });
+            rethrowIfFailedLocked();
+            const size_t at = m_pending.size();
+            const size_t bytes = sizeof(RecordHeader) + alignUp(size);
+            m_pending.resize(at + bytes);
+            const RecordHeader header{op, size, flags, 0u};
+            std::memcpy(m_pending.data() + at, &header, sizeof(header));
+            if (size != 0u)
+                std::memcpy(m_pending.data() + at + sizeof(RecordHeader), payload, size);
+            m_pendingBytes += bytes;
+            ++m_submitted;
+            lock.unlock();
+            m_workCv.notify_one();
+        }
+
+        // Wait until everything queued before this call has run. Rethrows a worker failure (emulation-thread callers).
+        void drain() const
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (!m_worker.joinable())
+            {
+                rethrowIfFailedLocked();
+                return;
+            }
+            const uint64_t target = m_submitted;
+            m_doneCv.wait(lock, [&] { return m_completed >= target || m_error; });
+            rethrowIfFailedLocked();
+        }
+
+        bool drainNoThrow() const
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (m_worker.joinable())
+            {
+                const uint64_t target = m_submitted;
+                m_doneCv.wait(lock, [&] { return m_completed >= target || m_error; });
+            }
+            return !m_error;
+        }
+
+        void rethrowIfFailedLocked() const
+        {
+            if (m_error)
+                std::rethrow_exception(m_error);
+        }
+
+        void execute(Op op, const uint8_t *payload, uint32_t size, uint32_t flags)
+        {
+            switch (op)
+            {
+            case Op::Submit:
+            {
+                GSPrimitiveBatch batch;
+                std::memcpy(&batch, payload, sizeof(batch));
+                m_inner->Submit(batch);
+                break;
+            }
+            case Op::LoadClut:
+            {
+                ClutArgs args;
+                std::memcpy(&args, payload, sizeof(args));
+                m_inner->LoadClut(args.tex0, args.texclut);
+                break;
+            }
+            case Op::BeginTransfer:
+            {
+                GSTransferCommand command;
+                std::memcpy(&command, payload, sizeof(command));
+                m_inner->BeginTransfer(command);
+                break;
+            }
+            case Op::UploadImage:
+                m_inner->UploadImage((flags & 1u) != 0u ? nullptr : payload, size);
+                break;
+            case Op::Flush:
+                m_inner->Flush();
+                break;
+            case Op::TextureFlush:
+                m_inner->TextureFlush();
+                break;
+            case Op::Sync:
+            {
+                uint32_t value = 0u;
+                std::memcpy(&value, payload, sizeof(value));
+                m_inner->Sync(static_cast<GSSyncReason>(value));
+                break;
+            }
+            case Op::ClearFramebuffer:
+            {
+                ClearArgs args;
+                std::memcpy(&args, payload, sizeof(args));
+                (void)m_inner->ClearFramebuffer(args.context, args.rgba);
+                break;
+            }
+            case Op::WriteVram:
+            {
+                WriteArgs a;
+                std::memcpy(&a, payload, sizeof(a));
+                m_inner->WriteVram(a.psm, a.base, a.bw, a.x, a.y, a.value);
+                break;
+            }
+            }
+        }
+
+        void workerLoop()
+        {
+            std::vector<uint8_t> batch;
+            for (;;)
+            {
+                uint64_t count = 0u;
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_workCv.wait(lock, [&] { return m_stop || !m_pending.empty(); });
+                    if (m_pending.empty())
+                        return; // stop requested and nothing left
+                    batch.swap(m_pending);
+                    count = m_submitted - m_completed;
+                    m_pendingBytes = 0u;
+                }
+                m_spaceCv.notify_all();
+                if (!m_failed)
+                {
+                    try
+                    {
+                        size_t at = 0u;
+                        while (at < batch.size())
+                        {
+                            RecordHeader header;
+                            std::memcpy(&header, batch.data() + at, sizeof(header));
+                            execute(header.op, batch.data() + at + sizeof(RecordHeader), header.size, header.flags);
+                            at += sizeof(RecordHeader) + alignUp(header.size);
+                        }
+                    }
+                    catch (...)
+                    {
+                        m_failed = true;
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        m_error = std::current_exception();
+                    }
+                }
+                batch.clear();
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_completed += count;
+                }
+                m_doneCv.notify_all();
+                m_spaceCv.notify_all();
+            }
+        }
+
+        std::unique_ptr<GSRasterBackend> m_inner; // GSCpuBackend, or the GPU backend (same predicates)
+        uint8_t *m_vram = nullptr;
+        mutable std::mutex m_mutex;
+        mutable std::condition_variable m_workCv;
+        mutable std::condition_variable m_doneCv;
+        mutable std::condition_variable m_spaceCv;
+        std::vector<uint8_t> m_pending;
+        size_t m_pendingBytes = 0u;
+        uint64_t m_submitted = 0u;
+        uint64_t m_completed = 0u;
+        bool m_stop = false;
+        bool m_failed = false; // worker-only copy of "m_error is set"
+        std::exception_ptr m_error;
+        std::thread m_worker;
+    };
+}
+#endif
+
+namespace
+{
+#if defined(_WIN32)
+    // Optional GPU backend (PS2X_GS_BACKEND=gpu): parallel-gs (Vulkan compute) in ps2x_gs_gpu.dll, built separately
+    // (ps2xRuntime/gs_gpu/CMakeLists.txt) and loaded from the exe's folder. It receives a factory for GSCpuBackend
+    // helpers, which run Present / local->host / VRAM peeks on the host copy of local memory. Any failure (no DLL,
+    // ABI mismatch, no Vulkan) falls back to the CPU backend. The DLL is never unloaded.
+    struct PS2xGsGpuAbi
+    {
+        uint32_t version;
+        uint32_t sizeofPrimitiveBatch;
+        uint32_t sizeofPresentationRequest;
+        uint32_t sizeofPresentationFrame;
+        uint32_t sizeofTransferCommand;
+        uint32_t sizeofTransferSnapshot;
+    };
+    using PS2xGsGpuCreateFn = GSRasterBackend *(*)(const PS2xGsGpuAbi *, GSRasterBackend *(*)(), char *, size_t);
+
+    GSRasterBackend *makeCpuHelperBackend()
+    {
+        return new GSCpuBackend();
+    }
+
+    std::unique_ptr<GSRasterBackend> tryMakeGpuBackend()
+    {
+        wchar_t path[MAX_PATH + 32] = {};
+        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (len == 0u || len >= MAX_PATH)
+            return nullptr;
+        DWORD dirEnd = len;
+        while (dirEnd > 0u && path[dirEnd - 1u] != L'\\' && path[dirEnd - 1u] != L'/')
+            --dirEnd;
+        const wchar_t dllName[] = L"ps2x_gs_gpu.dll";
+        std::memcpy(path + dirEnd, dllName, sizeof(dllName));
+        HMODULE dll = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!dll)
+        {
+            std::cerr << "[gs] PS2X_GS_BACKEND=gpu: ps2x_gs_gpu.dll not found next to the exe; using the CPU backend"
+                      << std::endl;
+            return nullptr;
+        }
+        const auto create = reinterpret_cast<PS2xGsGpuCreateFn>(GetProcAddress(dll, "ps2x_gs_gpu_create"));
+        if (!create)
+        {
+            std::cerr << "[gs] PS2X_GS_BACKEND=gpu: ps2x_gs_gpu_create missing; using the CPU backend" << std::endl;
+            return nullptr;
+        }
+        const PS2xGsGpuAbi abi{1u,
+                               static_cast<uint32_t>(sizeof(GSPrimitiveBatch)),
+                               static_cast<uint32_t>(sizeof(GSPresentationRequest)),
+                               static_cast<uint32_t>(sizeof(PresentationFrame)),
+                               static_cast<uint32_t>(sizeof(GSTransferCommand)),
+                               static_cast<uint32_t>(sizeof(GSTransferSnapshot))};
+        char error[256] = {};
+        GSRasterBackend *backend = create(&abi, &makeCpuHelperBackend, error, sizeof(error));
+        if (!backend)
+        {
+            std::cerr << "[gs] PS2X_GS_BACKEND=gpu: GPU backend unavailable (" << error << "); using the CPU backend"
+                      << std::endl;
+            return nullptr;
+        }
+        std::cerr << "[gs] GPU backend enabled (PS2X_GS_BACKEND=gpu)" << std::endl;
+        return std::unique_ptr<GSRasterBackend>(backend);
+    }
+#endif
+
+    // GS's default backend: the plain CPU backend (or the GPU backend with PS2X_GS_BACKEND=gpu), wrapped in the
+    // threaded proxy when PS2X_GS_THREAD=1.
+    // Only the GS constructor uses this; setRasterBackend(nullptr) keeps building the plain backend (unit tests).
+    std::unique_ptr<GSRasterBackend> makeDefaultRasterBackend()
+    {
+        std::unique_ptr<GSRasterBackend> inner;
+#if defined(_WIN32)
+        static const bool wantGpu = [] {
+            const char *value = std::getenv("PS2X_GS_BACKEND");
+            return value && std::strcmp(value, "gpu") == 0;
+        }();
+        if (wantGpu)
+            inner = tryMakeGpuBackend();
+#endif
+        if (!inner)
+            inner = std::make_unique<GSCpuBackend>();
+#if defined(PS2X_HAS_GS_RENDER_THREAD)
+        static const bool threaded = [] {
+            const char *value = std::getenv("PS2X_GS_THREAD");
+            const bool on = value && value[0] == '1' && value[1] == '\0';
+            if (on)
+                std::cerr << "[gs] render thread enabled (PS2X_GS_THREAD=1)" << std::endl;
+            return on;
+        }();
+        if (threaded)
+            return std::make_unique<GSThreadedBackend>(std::move(inner));
+#endif
+        return inner;
+    }
+}
+
+
 GS::GS()
-    : m_backend(std::make_unique<GSCpuBackend>())
+    : m_backend(makeDefaultRasterBackend())
 {
     reset();
 }
@@ -725,8 +1190,9 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             if ((nloop * nreg) & 1)
                 offset += 8;
         }
-        else if (flg == GIF_FMT_IMAGE)
+        else if (flg == GIF_FMT_IMAGE || flg == GIF_FMT_DISABLED)
         {
+            // FLG=3 ("disabled") is defined to behave exactly like IMAGE.
             uint32_t imageBytes = nloop * 16;
             if (offset + imageBytes > sizeBytes)
                 imageBytes = sizeBytes - offset;

@@ -5,6 +5,12 @@
 
 namespace ps2_stubs
 {
+    bool readSharedCdSectors(uint32_t lbn,uint32_t sectors,void *destination,size_t bytes)
+    {
+        if (!destination || static_cast<uint64_t>(sectors)*2048u!=bytes || bytes>2u*1024u*1024u) return false;
+        return readCdSectors(lbn,sectors,static_cast<uint8_t*>(destination),bytes);
+    }
+
     namespace
     {
         constexpr uint32_t kCdStreamBlocking = 1u;
@@ -539,7 +545,34 @@ namespace ps2_stubs
 
     void sceCdReadIOPm(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        sceCdRead(rdram, ctx, runtime);
+        (void)rdram;
+        const uint32_t lbn=getRegU32(ctx,4), sectors=getRegU32(ctx,5), destination=getRegU32(ctx,6);
+        const uint64_t bytes=static_cast<uint64_t>(sectors)*kCdSectorSize;
+        if (!runtime || bytes==0u || bytes>2u*1024u*1024u ||
+            !runtime->isIopMemoryRange(destination,static_cast<uint32_t>(bytes)))
+        {
+            g_lastCdError=0x30;
+            setReturnS32(ctx,0);
+            return;
+        }
+        std::vector<uint8_t> data(static_cast<size_t>(bytes));
+        const bool read=readCdSectors(lbn,sectors,data.data(),data.size());
+        const bool copied=read && runtime->writeIopMemory(destination,data.data(),data.size());
+        if (!copied)
+        {
+            if (read) g_lastCdError=0x30;
+            setReturnS32(ctx,0);
+            return;
+        }
+        g_cdStreamingLbn=lbn+sectors;
+        static unsigned traceCount=0u;
+        if (traceCount++<16u)
+        {
+            uint32_t first=0u; std::memcpy(&first,data.data(),4u);
+            std::cerr << "[CD:read-iop] lbn=0x" << std::hex << lbn << " sectors=0x" << sectors
+                      << " IOP=0x" << destination << " first=0x" << first << std::dec << '\n';
+        }
+        setReturnS32(ctx,1);
     }
 
     void sceCdSearchFile(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

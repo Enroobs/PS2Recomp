@@ -3,6 +3,7 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/SIF.h"
+#include "Kernel/Stubs/CD.h"
 #include "runtime/ps2_memory.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
@@ -13,6 +14,28 @@
 #include <iostream>
 #include <limits>
 #include <utility>
+
+bool PS2IopHostAdapter::readPad(uint32_t port, ps2x::iop::PadInputState &state)
+{
+    state = {};
+    // The existing backend exposes one controller with keyboard fallback.
+    // Do not duplicate controller zero onto the second physical SIO2 port.
+    if (port != 0u)
+        return false;
+    uint8_t bytes[32]{};
+    if (!m_runtime.padBackend().readState(0, 0, bytes, sizeof(bytes)))
+        return false;
+    state.connected = true;
+    const uint16_t wire = static_cast<uint16_t>(bytes[2] | (uint16_t{bytes[3]} << 8u));
+    state.buttons = static_cast<uint16_t>(~wire);
+    state.rightX = bytes[4]; state.rightY = bytes[5];
+    state.leftX = bytes[6]; state.leftY = bytes[7];
+    constexpr uint16_t pressureBits[] = {0x20u,0x80u,0x10u,0x40u,0x1000u,0x2000u,
+        0x4000u,0x8000u,0x400u,0x800u,0x100u,0x200u};
+    for (size_t i = 0; i < state.pressure.size(); ++i)
+        state.pressure[i] = (state.buttons & pressureBits[i]) ? 0xFFu : 0u;
+    return true;
+}
 
 #if !defined(_WIN32)
 #include <sys/types.h>
@@ -296,6 +319,11 @@ std::string PS2IopHostAdapter::translateGuestPath(std::string_view path) const
     return hostPath.string();
 }
 
+std::optional<bool> PS2IopHostAdapter::readDiscSectors(uint32_t lbn,uint32_t sectors,void *destination,size_t bytes)
+{
+    return ps2_stubs::readSharedCdSectors(lbn,sectors,destination,bytes);
+}
+
 uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
 {
     if (path.empty())
@@ -470,6 +498,14 @@ int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &reques
 
     // EE n32 ABI: the fifth argument travels in $t0, matching the sceMc* stubs.
     setRegU32(&context, 8, request.arguments[4]);
+
+    // sceMcGetDir(port, slot, name, mode, maxent, table) has a sixth argument in $t1. The host
+    // implementation ignores mode, so MCSERV carries the table address in that request slot.
+    if (request.operation == ps2x::iop::MemoryCardOperation::GetDir)
+    {
+        setRegU32(&context, 7, 0u);
+        setRegU32(&context, 9, request.arguments[3]);
+    }
 
     handler(m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM(),
             &context,

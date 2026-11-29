@@ -12,6 +12,9 @@ add_library(ps2_iop STATIC
     src/emulator/core/iop_cpu.cpp
     src/emulator/core/iop_kernel.cpp
     src/emulator/core/iop_memory.cpp
+    src/emulator/devices/iop_dualshock2.cpp
+    src/emulator/devices/iop_sio2.cpp
+    src/emulator/devices/iop_spu2.cpp
     src/emulator/services/iop_module_loader.cpp
     src/emulator/services/iop_rpc.cpp
     src/emulator/imports/iop_cdvd.cpp
@@ -44,6 +47,10 @@ add_library(ps2x::iop ALIAS ps2_iop)
 
 if(PS2X_IOP_BUILD_TESTS)
     enable_testing()
+    add_executable(ps2_iop_sio2_tests tests/iop_sio2_tests.cpp)
+    target_link_libraries(ps2_iop_sio2_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_sio2_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_sio2_tests COMMAND ps2_iop_sio2_tests)
     add_executable(ps2_iop_emulator_tests tests/iop_emulator_tests.cpp)
     target_link_libraries(ps2_iop_emulator_tests PRIVATE ps2_iop)
     add_test(NAME ps2_iop_emulator_tests COMMAND ps2_iop_emulator_tests)

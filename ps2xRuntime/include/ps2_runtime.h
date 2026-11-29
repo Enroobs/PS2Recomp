@@ -237,6 +237,21 @@ inline uint8_t ps2PathWatchExtractByteFromWrite(uint32_t writeAddr, uint32_t wat
     return static_cast<uint8_t>((valueHi >> ((byteIndex - 8u) * 8u)) & 0xFFu);
 }
 
+// Temporary diagnostic instrumentation (2026-08-03): implemented in
+// ps2_runtime.cpp. Logs writes landing in a specific guest address range
+// being investigated (the PC=0x4391f8 stall). Kept
+// out-of-line since ps2TraceGuestWrite is inline and called from every
+// generated WRITE8/16/32/64/128 site in the whole codebase.
+void logGuestWriteForDiagnostics(uint32_t guestAddr,
+                                 uint32_t size,
+                                 uint64_t valueLo,
+                                 uint64_t valueHi,
+                                 const char *op,
+                                 uint32_t pc);
+
+inline uint32_t g_ps2WriteWatchLo = 0xFFFFFFFFu;
+inline uint32_t g_ps2WriteWatchHi = 0u;
+
 inline void ps2TraceGuestWrite(uint8_t *rdram,
                                uint32_t guestAddr,
                                uint32_t size,
@@ -246,6 +261,15 @@ inline void ps2TraceGuestWrite(uint8_t *rdram,
                                const R5900Context *ctx)
 {
     (void)rdram;
+    // Opt-in diagnostic watch range, set at startup from PS2X_WRITE_WATCH=<loHex>:<hiHex>
+    // (physical addresses; logs every guest write overlapping [lo, hi) with its pc to
+    // ps2_debug_dumps/memory_write_trace.txt). Disabled by default (lo > hi); the range check
+    // stays negligible for the overwhelming majority of guest writes that don't match.
+    const uint32_t watchedAddr = guestAddr & 0x1FFFFFFFu;
+    if (watchedAddr + size > g_ps2WriteWatchLo && watchedAddr < g_ps2WriteWatchHi)
+    {
+        logGuestWriteForDiagnostics(guestAddr, size, valueLo, valueHi, op, ctx ? ctx->pc : 0u);
+    }
     (void)guestAddr;
     (void)size;
     (void)valueLo;
@@ -287,7 +311,7 @@ public:
 
     bool initialize(const char *title = "PS2 Game");
     bool syncCoreSubsystems();
-    bool loadELF(const std::string &elfPath);
+    bool loadELF(const std::string &elfPath, const std::string &cdImagePath = "");
     void run();
 
     [[nodiscard]] ps2x::iop::ModuleLoadResult loadIopModule(std::string_view path, const void *arguments = nullptr, uint32_t argumentSize = 0);
@@ -357,7 +381,7 @@ public:
 
     static const IoPaths &getIoPaths();
     static void setIoPaths(const IoPaths &paths);
-    static void configureIoPathsFromElf(const std::string &elfPath);
+    static void configureIoPathsFromElf(const std::string &elfPath, const std::string &cdImagePath = "");
 
     void SignalException(R5900Context *ctx, PS2Exception exception);
 

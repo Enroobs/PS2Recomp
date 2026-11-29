@@ -386,6 +386,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_pad.cpp
+    src/lib/ps2_native_gamepad.cpp
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
@@ -443,6 +444,17 @@ file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
 
 set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+
+# Keep newly recovered leafs out of the established unity batches so adding
+# them does not reshuffle or recompile unrelated preserved game functions.
+foreach(ae3_leaf IN ITEMS 001f0300_0x1f0300 001f0308_0x1f0308 001f0310_0x1f0310 001f0318_0x1f0318 001f0320_0x1f0320
+    001eee10_0x1eee10 001eee24_0x1eee24 001eee2c_0x1eee2c 004ca8a0_0x4ca8a0 004ca8a8_0x4ca8a8 004d9758_0x4d9758
+    003b9258_0x3b9258 003b9270_0x3b9270 003b3640_0x3b3640 002843d4_0x2843d4 0036e4a0_0x36e4a0
+    0035f418_0x35f418 003b90a8_0x3b90a8 003ee5c8_0x3ee5c8 003f61b0_0x3f61b0 0049f614_0x49f614
+    003d9ae0_0x3d9ae0 005174c4_0x5174c4 00160310_0x160310 00160424_0x160424)
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/runner/FUN_${ae3_leaf}.cpp"
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+endforeach()
 
 if(EXISTS "${RUNNER_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")
@@ -507,10 +519,172 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+if(WIN32)
+    target_link_libraries(ps2_runtime PRIVATE Xinput)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
 )
+
+# Byte-verified original short methods are compiled as their own unity group;
+# the established runner's source batches and previous repairs stay unchanged.
+file(GLOB AE3_SHORT_VIRTUAL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-short/*.cpp")
+if(AE3_SHORT_VIRTUAL_SOURCES)
+    add_library(ae3_short_virtuals OBJECT ${AE3_SHORT_VIRTUAL_SOURCES})
+    target_link_libraries(ae3_short_virtuals PRIVATE ps2_runtime)
+    target_compile_features(ae3_short_virtuals PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_short_virtuals PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_short_virtuals PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_short_virtuals PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_short_virtuals>)
+endif()
+
+# Census-recovered original functions (vtable / function-pointer-table targets). Runner only;
+# provenance is checked from the ELF by ae3_gap_batch_regression without linking them.
+file(GLOB AE3_GAP_FUNCTION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-gap/*.cpp")
+if(AE3_GAP_FUNCTION_SOURCES)
+    add_library(ae3_gap_functions OBJECT ${AE3_GAP_FUNCTION_SOURCES})
+    target_link_libraries(ae3_gap_functions PRIVATE ps2_runtime)
+    target_compile_features(ae3_gap_functions PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_gap_functions PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ae3_gap_declarations.h")
+    set_target_properties(ae3_gap_functions PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_gap_functions PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_gap_functions>)
+endif()
+
+file(GLOB AE3_DIRECT_SHORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-direct-short/*.cpp")
+if(AE3_DIRECT_SHORT_SOURCES)
+    add_library(ae3_direct_short OBJECT ${AE3_DIRECT_SHORT_SOURCES})
+    target_link_libraries(ae3_direct_short PRIVATE ps2_runtime)
+    target_compile_features(ae3_direct_short PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_direct_short PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_direct_short PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_direct_short PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_direct_short>)
+endif()
+
+file(GLOB AE3_FPU_SHORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-fpu-short/*.cpp")
+if(AE3_FPU_SHORT_SOURCES)
+    add_library(ae3_fpu_short OBJECT ${AE3_FPU_SHORT_SOURCES})
+    target_link_libraries(ae3_fpu_short PRIVATE ps2_runtime)
+    target_compile_features(ae3_fpu_short PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_fpu_short PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_fpu_short PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_fpu_short PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_fpu_short>)
+endif()
+
+file(GLOB AE3_MEMORY_SHORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-memory-short/*.cpp")
+if(AE3_MEMORY_SHORT_SOURCES)
+    add_library(ae3_memory_short OBJECT ${AE3_MEMORY_SHORT_SOURCES})
+    target_link_libraries(ae3_memory_short PRIVATE ps2_runtime)
+    target_compile_features(ae3_memory_short PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_memory_short PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_memory_short PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_memory_short PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_memory_short>)
+endif()
+
+file(GLOB AE3_BOOT_METHOD_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-boot-methods/*.cpp")
+# Recompiled game code is not part of this repository (regenerate it from your own disc).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-pad-transition/FUN_004cc590_0x4cc590.cpp")
+    add_library(ae3_pad_transition OBJECT src/recovered-pad-transition/FUN_004cc590_0x4cc590.cpp)
+    target_link_libraries(ae3_pad_transition PRIVATE ps2_runtime)
+    target_compile_features(ae3_pad_transition PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(ae3_pad_transition PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_pad_transition>)
+endif()
+
+if(AE3_BOOT_METHOD_SOURCES)
+    add_library(ae3_boot_methods OBJECT ${AE3_BOOT_METHOD_SOURCES})
+    target_link_libraries(ae3_boot_methods PRIVATE ps2_runtime)
+    target_compile_features(ae3_boot_methods PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(ae3_boot_methods PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_boot_methods>)
+endif()
+
+file(GLOB AE3_FLOAT_PROPERTY_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-float-properties/*.cpp")
+if(AE3_FLOAT_PROPERTY_SOURCES)
+    add_library(ae3_float_properties OBJECT ${AE3_FLOAT_PROPERTY_SOURCES})
+    target_link_libraries(ae3_float_properties PRIVATE ps2_runtime)
+    target_compile_features(ae3_float_properties PRIVATE cxx_std_20)
+    set_target_properties(ae3_float_properties PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 16)
+    if(MSVC)
+        target_compile_options(ae3_float_properties PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_float_properties>)
+endif()
+
+file(GLOB AE3_VTABLE_RESET_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-vtable-reset/*.cpp")
+file(GLOB AE3_XML_FAMILY_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-xml-family/*.cpp")
+file(GLOB AE3_PARSER_STATE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/recovered-parser-states/*.cpp")
+if(AE3_PARSER_STATE_SOURCES)
+    add_library(ae3_parser_states OBJECT ${AE3_PARSER_STATE_SOURCES})
+    target_link_libraries(ae3_parser_states PRIVATE ps2_runtime)
+    target_compile_features(ae3_parser_states PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_parser_states PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_parser_states PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 16)
+    if(MSVC)
+        target_compile_options(ae3_parser_states PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_parser_states>)
+endif()
+
+if(AE3_XML_FAMILY_SOURCES)
+    add_library(ae3_xml_family OBJECT ${AE3_XML_FAMILY_SOURCES})
+    target_link_libraries(ae3_xml_family PRIVATE ps2_runtime)
+    target_compile_features(ae3_xml_family PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_xml_family PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_xml_family PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 16)
+    if(MSVC)
+        target_compile_options(ae3_xml_family PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_xml_family>)
+endif()
+
+if(AE3_VTABLE_RESET_SOURCES)
+    add_library(ae3_vtable_reset OBJECT ${AE3_VTABLE_RESET_SOURCES})
+    target_link_libraries(ae3_vtable_reset PRIVATE ps2_runtime)
+    target_compile_features(ae3_vtable_reset PRIVATE cxx_std_20)
+    target_precompile_headers(ae3_vtable_reset PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime.h")
+    set_target_properties(ae3_vtable_reset PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
+    if(MSVC)
+        target_compile_options(ae3_vtable_reset PRIVATE /FS /bigobj /MP4)
+    endif()
+    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ae3_vtable_reset>)
+endif()
 
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
@@ -575,6 +749,9 @@ endif()
 # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
 if(MSVC)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+    # Preserve the custom AE3 Debug runner's host-stack reserve.
+    target_link_options(ps2EntryRunner PRIVATE "/STACK:268435456,1048576")
+    target_compile_options(ps2EntryRunner PRIVATE /bigobj /MP4)
 endif()
 
 # Vita: Work around for GCC 10's LTO plugin

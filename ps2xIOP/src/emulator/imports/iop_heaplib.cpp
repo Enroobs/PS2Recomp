@@ -35,8 +35,8 @@ namespace ps2x::iop::detail
         case 7:
             setV0(m_memory.freeAllocation(a1) ? 0u : 0xFFFFFFFFu);
             return true;
-        case 8:
-            setV0(m_memory.maxFreeMemory());
+        case 8: // HeapTotalFreeSize
+            setV0(m_memory.totalFreeMemory());
             return true;
         case 11:
             setV0(0u);

@@ -19,8 +19,11 @@ namespace ps2x::iop::detail
         constexpr uint32_t kMcservDev9Sid = 0x80000480u;
         constexpr int32_t kSucceeded = 0;
         constexpr int32_t kDenied = -5;
-        constexpr uint32_t kMcservVersion = 0x0205u;
-        constexpr uint32_t kMcmanVersion = 0x0206u;
+        // libmc only checks minimums, and later SDKs raised them: Ape Escape 3 (SCUS-97501) refuses
+        // mcserv < 0x20A or mcman < 0x20E and then never issues another card call. These are the values
+        // its own disc modules answer with (measured on the physical route).
+        constexpr uint32_t kMcservVersion = 0x0210u;
+        constexpr uint32_t kMcmanVersion = 0x0230u;
         constexpr uint32_t kCreateDirectory = 0x0040u;
 
         enum class Operation
@@ -176,6 +179,8 @@ namespace ps2x::iop::detail
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_unknownRpcLogCount = 0u;
+                    m_callLogCount = 0u;
+                    m_haveInfoResult = false;
                 }
                 (void)call(MemoryCardOperation::Init);
             }
@@ -242,6 +247,7 @@ namespace ps2x::iop::detail
                     }
                 }
 
+                logCall(request.function, operation, result);
                 writeResult(request.receive, result);
                 return response;
             }
@@ -296,9 +302,12 @@ namespace ps2x::iop::detail
                 case Operation::Delete:
                     return call(MemoryCardOperation::Delete, port, slot, nameAddress);
                 case Operation::GetDir:
-                    // MCSERV normally DMA-writes entries. The existing HLE returns
-                    // zero entries instead of fabricating directory contents.
-                    return kSucceeded;
+                    // MCSERV DMA-writes up to maxEntries 64-byte sceMcTblGetDir records to the EE table
+                    // and returns the count. The host lists its card folder straight into that table.
+                    // sceMcGetDir takes six arguments (port, slot, name, mode, maxent, table); the host
+                    // ignores mode, so the request carries the table address in its place.
+                    return call(MemoryCardOperation::GetDir, port, slot, nameAddress, parameter.pointer,
+                                static_cast<uint32_t>(std::max(parameter.maxEntries, 0)));
                 case Operation::GetEnt:
                     return 1024;
                 default:
@@ -371,6 +380,28 @@ namespace ps2x::iop::detail
                 }
             }
 
+            // Bounded trace of card traffic: every status poll would flood the log, so GetInfo is
+            // reported only when its result changes; other operations are reported up to a cap.
+            void logCall(uint32_t function, Operation operation, int32_t result)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (operation == Operation::GetInfo)
+                    {
+                        if (m_haveInfoResult && m_lastInfoResult == result)
+                            return;
+                        m_haveInfoResult = true;
+                        m_lastInfoResult = result;
+                    }
+                    if (m_callLogCount >= 256u)
+                        return;
+                    ++m_callLogCount;
+                }
+                std::ostringstream message;
+                message << "[MC:rpc] function=0x" << std::hex << function << std::dec << " result=" << result;
+                m_host.log(LogLevel::Info, message.str());
+            }
+
             void logUnknown(const RpcRequest &request)
             {
                 {
@@ -392,6 +423,9 @@ namespace ps2x::iop::detail
             IopHost &m_host;
             mutable std::mutex m_mutex;
             uint32_t m_unknownRpcLogCount = 0u;
+            uint32_t m_callLogCount = 0u;
+            bool m_haveInfoResult = false;
+            int32_t m_lastInfoResult = 0;
             const std::array<uint32_t, 2> m_sids = {kMcservSid, kMcservDev9Sid};
             const std::array<std::string_view, 2> m_moduleAliases = {"mcserv", "xmcserv"};
         };

@@ -108,7 +108,7 @@ namespace
         IopSubsystem iop(host);
         require(iop.loadModule("rom0:XMCSERV").moduleId > 0, "XMCSERV load failed");
         require(iop.handleRpc(request(mcSid, 0xFEu, 16u)).handled, "init RPC failed");
-        require(host.word(0x800u) == 0u && host.word(0x804u) == 0x0205u && host.word(0x808u) == 0x0206u,
+        require(host.word(0x800u) == 0u && host.word(0x804u) == 0x0210u && host.word(0x808u) == 0x0230u,
                 "new memory-card init layout changed");
         require(host.word(0x80Cu) == 0xCCCCCCCCu, "new init wrote beyond 12-byte response");
     }

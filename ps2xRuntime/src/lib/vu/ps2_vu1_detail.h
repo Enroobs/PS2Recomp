@@ -2,6 +2,7 @@
 #define PS2_VU1_DETAIL_H
 
 #include <cstdint>
+#include <cstring>
 
 // Instruction field extraction helpers
 static inline uint8_t DEST(uint32_t i) { return (uint8_t)((i >> 21) & 0xF); }
@@ -27,3 +28,18 @@ static inline int16_t IMM15(uint32_t i)
 }
 
 #endif
+
+// VU operand normalisation (denormals -> signed zero, Inf/NaN -> signed max finite), inline for the hot upper paths.
+// Same bits as VU1Interpreter::normalizeOperand, which forwards here. Idempotent: normalising twice changes nothing.
+static inline float vuNormalizeOperand(float value)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    if (exponent == 0u)
+        bits &= 0x80000000u;
+    else if (exponent == 0xFFu)
+        bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}

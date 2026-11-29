@@ -6,6 +6,8 @@
 #include "module_factories.h"
 #include "ps2x/iop/ps2_path.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +22,8 @@ namespace ps2x::iop
             : host(hostRef),
               emulator(hostRef)
         {
+            const char *hostCard = std::getenv("PS2X_HOST_MEMORY_CARD");
+            hostMemoryCard = !(hostCard && hostCard[0] == '0');
             coreServices.emplace_back(detail::createMcservService(host));
             coreServices.emplace_back(detail::createDbcmanService(host));
             coreServices.emplace_back(detail::createLibSdService(host));
@@ -65,6 +69,38 @@ namespace ps2x::iop
             }
         }
 
+        // Host-folder memory card. A disc-supplied MCSERV/MCMAN pair reaches the card through SIO2, and the
+        // SIO2 emulation models controllers only (no card device), so that pair can only ever report
+        // "no memory card". While such a physical server owns a memory-card SID, its RPCs are served by the
+        // MCSERV HLE service (host folders mc0/mc1) instead. It is looked up directly, not through `routes`:
+        // a module loaded from a memory buffer has no path, so the service is never "active" by module name.
+        // PS2X_HOST_MEMORY_CARD=0 restores the physical route.
+        detail::IopService *hostMemoryCardService(uint32_t sid) const
+        {
+            constexpr uint32_t kMcservSid = 0x80000400u;
+            constexpr uint32_t kMcservDev9Sid = 0x80000480u;
+            if (!hostMemoryCard || (sid != kMcservSid && sid != kMcservDev9Sid) || !emulator.hasRpcServer(sid))
+                return nullptr;
+            for (const auto &service : coreServices)
+            {
+                const auto sids = service->sids();
+                if (std::find(sids.begin(), sids.end(), sid) == sids.end())
+                    continue;
+                return service.get();
+            }
+            return nullptr;
+        }
+
+        void logHostMemoryCardOnce()
+        {
+            if (hostMemoryCardLogged)
+                return;
+            hostMemoryCardLogged = true;
+            host.log(LogLevel::Info,
+                     "[IOP:HLE] memory card: physical MCSERV owns the card SID but SIO2 has no card device; "
+                     "serving card RPCs from the host folder (PS2X_HOST_MEMORY_CARD=0 disables)");
+        }
+
         void recordLoadOutcome(std::string_view path, bool hle)
         {
             constexpr size_t maxOutcomes = 32u;
@@ -84,6 +120,8 @@ namespace ps2x::iop
         std::vector<std::string> loadOutcomes;
         std::unordered_set<std::string> loggedLoadPaths;
         std::string lastError;
+        bool hostMemoryCard = true;
+        bool hostMemoryCardLogged = false;
         detail::IopModuleManager moduleManager;
         detail::IopEmulator emulator;
     };
@@ -102,6 +140,7 @@ namespace ps2x::iop
         m_impl->moduleManager.reset();
         m_impl->loadOutcomes.clear();
         m_impl->loggedLoadPaths.clear();
+        m_impl->hostMemoryCardLogged = false;
         for (auto &service : m_impl->coreServices)
         {
             if (service)
@@ -196,6 +235,12 @@ namespace ps2x::iop
 
     RpcResult IopSubsystem::handleRpc(const RpcRequest &request)
     {
+        if (detail::IopService *card = m_impl->hostMemoryCardService(request.sid))
+        {
+            m_impl->logHostMemoryCardOnce();
+            return card->handleRpc(request);
+        }
+
         const auto route = m_impl->routes.find(request.sid);
         detail::IopService *hle = route != m_impl->routes.end() ? route->second : nullptr;
 
@@ -205,6 +250,21 @@ namespace ps2x::iop
             return emulated;
         }
         return hle->handleRpc(request);
+    }
+
+    RpcResult IopSubsystem::handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source)
+    {
+        // This is a physical-IOP transport path, not an HLE success fallback.
+        return m_impl->emulator.handleRpcFromIopBuffer(request, source);
+    }
+
+    bool IopSubsystem::hasEmulatedRpcServer(uint32_t sid) const noexcept
+    {
+        // A memory-card SID taken over by the host-folder card must go through handleRpc (EE-buffer
+        // packets), not through the physical server's IOP-buffer transport.
+        if (m_impl->hostMemoryCardService(sid))
+            return false;
+        return m_impl->emulator.hasRpcServer(sid);
     }
 
     void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
@@ -217,6 +277,21 @@ namespace ps2x::iop
             }
         }
         m_impl->emulator.onSifTransfer(transfer);
+    }
+
+    uint32_t IopSubsystem::allocateMemoryHigh(uint32_t size, uint32_t alignment)
+    {
+        return m_impl->emulator.allocateMemoryHigh(size,alignment);
+    }
+
+    bool IopSubsystem::receiveSifCommand(const void *packet, size_t size)
+    {
+        return m_impl->emulator.receiveSifCommand(packet,size);
+    }
+
+    ModuleLoadResult IopSubsystem::loadModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize)
+    {
+        return m_impl->emulator.loadModuleIopBuffer(address,arguments,argumentSize);
     }
 
     uint32_t IopSubsystem::allocateMemory(uint32_t size, uint32_t alignment)
@@ -247,6 +322,11 @@ namespace ps2x::iop
     bool IopSubsystem::isMemoryRange(uint32_t address, size_t size) const
     {
         return m_impl->emulator.isMemoryRange(address, size);
+    }
+
+    std::vector<std::string> IopSubsystem::debugThreadReport() const
+    {
+        return m_impl->emulator.threadReport();
     }
 
     DebugSnapshot IopSubsystem::debugSnapshot() const

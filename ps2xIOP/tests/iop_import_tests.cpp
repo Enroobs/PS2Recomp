@@ -71,7 +71,7 @@ namespace
     public:
         uint32_t executeGuestFunction(uint32_t address,
                                       uint32_t a0,
-                                      uint32_t,
+                                      uint32_t a1,
                                       uint32_t,
                                       uint32_t,
                                       uint32_t gp) override
@@ -79,6 +79,7 @@ namespace
             ++calls;
             lastAddress = address;
             lastArgument = a0;
+            lastCommon = a1;
             lastGp = gp;
             return callbackResult;
         }
@@ -87,6 +88,7 @@ namespace
         uint32_t calls = 0u;
         uint32_t lastAddress = 0u;
         uint32_t lastArgument = 0u;
+        uint32_t lastCommon = 0u;
         uint32_t lastGp = 0u;
     };
 
@@ -96,6 +98,52 @@ namespace
             return true;
         std::cerr << "FAIL: " << message << '\n';
         return false;
+    }
+
+    bool testSifSoftwareRegisters()
+    {
+        NullHost host;
+        IopMemory memory;
+        IopKernel kernel(memory);
+        IopRpcBridge bridge(host,memory,kernel);
+        IopCpuState cpu{};
+        cpu.gpr[4]=31u;
+        if (!expect(bridge.dispatchSifCmdImport(6u,cpu) && cpu.gpr[2]==0u,"IOP sreg not initially zero")) return false;
+        uint32_t packet[]={24u,0u,0x80000001u,0u,31u,0x12345678u};
+        if (!expect(bridge.receiveCommand(packet,sizeof(packet)),"Valid SET_SREG rejected")) return false;
+        if (!expect(bridge.dispatchSifCmdImport(6u,cpu) && cpu.gpr[2]==0x12345678u,"EE command did not reach IOP GetSreg")) return false;
+        cpu.gpr[5]=0x87654321u;
+        if (!expect(bridge.dispatchSifCmdImport(7u,cpu) && bridge.dispatchSifCmdImport(6u,cpu) &&
+                    cpu.gpr[2]==0x87654321u,"IOP SetSreg/GetSreg roundtrip failed")) return false;
+        packet[4]=32u;
+        if (!expect(!bridge.receiveCommand(packet,sizeof(packet)),"Out-of-range sreg accepted")) return false;
+        packet[4]=31u; packet[0]=20u;
+        if (!expect(!bridge.receiveCommand(packet,sizeof(packet)),"Mismatched packet size accepted")) return false;
+        packet[0]=24u;
+        if (!expect(!bridge.receiveCommand(packet,20u),"Truncated SET_SREG accepted")) return false;
+        bridge.reset();
+        if (!expect(bridge.dispatchSifCmdImport(6u,cpu) && cpu.gpr[2]==0u,"Reset retained IOP sregs")) return false;
+        cpu.gpr[4]=1u;cpu.gpr[5]=0x12340u;cpu.gpr[6]=0x45670u;cpu.gpr[28]=0x89AB0u;
+        memory.write32(0x12340u,0x03E00008u);memory.write32(0x12344u,0u);
+        if (!expect(bridge.dispatchSifCmdImport(10u,cpu) && cpu.gpr[2]==0u,"Command handler registration failed")) return false;
+        packet[0]=24u;packet[2]=1u;packet[4]=0xFACE1234u;
+        RecordingExecutor executor;
+        if (!expect(bridge.receiveCommand(packet,sizeof(packet)) && executor.calls==0u,"Command was rejected or ran before scheduling")) return false;
+        bridge.dispatchPendingCommands(executor);
+        if (!expect(executor.calls==1u && executor.lastAddress==0x12340u && executor.lastGp==0x89AB0u &&
+                    executor.lastCommon==0x45670u && memory.read32(executor.lastArgument+16u)==0xFACE1234u,
+                    "Command lost packet contents, callback or gp")) return false;
+        cpu.gpr[4]=1u;
+        if (!expect(bridge.dispatchSifCmdImport(11u,cpu) && !bridge.receiveCommand(packet,sizeof(packet)),"Removed handler still accepted commands")) return false;
+        cpu={};cpu.gpr[4]=1u;cpu.gpr[5]=0x4000u;cpu.gpr[6]=16u;cpu.gpr[28]=0x89AB0u;cpu.gpr[29]=0x5000u;
+        memory.write32(0x4000u,16u);memory.write32(0x4004u,0u);memory.write32(0x4008u,1u);memory.write32(0x400Cu,0u);
+        memory.write32(0x5010u,0u);memory.write32(0x5014u,0u);
+        memory.write32(0x5018u,0x12340u);memory.write32(0x501Cu,0x45670u);
+        RecordingExecutor completion;
+        if (!expect(bridge.dispatchSifCmdImport(28u,cpu,&completion) && cpu.gpr[2]!=0u &&
+                    completion.calls==1u && completion.lastAddress==0x12340u && completion.lastArgument==0x45670u &&
+                    completion.lastGp==0x89AB0u,"SifSendCmdIntr did not execute the completion callback")) return false;
+        return true;
     }
 
     bool testLoadcoreRebootLibraryMode()
@@ -331,7 +379,7 @@ namespace
 int main()
 {
     if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
-        !testTimrmanPeriodicCallback())
+        !testTimrmanPeriodicCallback() || !testSifSoftwareRegisters())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

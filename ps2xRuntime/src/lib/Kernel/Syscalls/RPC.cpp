@@ -545,6 +545,32 @@ namespace ps2_syscalls
 
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
 
+            // Internal native-handler abort contract: the request was claimed,
+            // but its bounded thread did not return. This is not a successful
+            // RPC and must never enter fallback dispatch or end callbacks.
+            if (iopResult.handled &&
+                iopResult.serverDispatchPolicy == ps2x::iop::ServerDispatchPolicy::Suppress &&
+                iopResult.callbackPolicy == ps2x::iop::CallbackPolicy::Suppress &&
+                !iopResult.signalCompletion && !iopResult.signalNowaitCompletion)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(g_rpc_mutex);
+                    g_rpc_clients[clientPtr].busy = false;
+                }
+                SifRpcDebugEvent event = makeRpcDebugEvent("CallRpcAborted", ctx, runtime);
+                event.clientPtr = clientPtr;
+                event.sid = sid;
+                event.rpcNum = rpcNum;
+                event.mode = mode;
+                event.result = -1;
+                pushSifRpcDebugEvent(event);
+                std::cerr << "[SIF:rpc-aborted] sid=0x" << std::hex << sid
+                          << " function=0x" << rpcNum << std::dec
+                          << " native handler did not return; no reply/completion published" << std::endl;
+                setReturnS32(ctx, -1);
+                return;
+            }
+
             if (iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)
             {

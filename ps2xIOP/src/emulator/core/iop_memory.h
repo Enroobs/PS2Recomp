@@ -10,6 +10,8 @@
 
 namespace ps2x::iop::detail
 {
+    class IopSio2;
+    class IopSpu2;
     class IopMemory
     {
     public:
@@ -40,6 +42,8 @@ namespace ps2x::iop::detail
         IopMemory();
 
         void reset();
+        void attachSio2(IopSio2 *sio2) noexcept { m_sio2 = sio2; }
+        void attachSpu2(IopSpu2 *spu2) noexcept { m_spu2 = spu2; }
 
         [[nodiscard]] uint8_t read8(uint32_t address) const;
         [[nodiscard]] uint16_t read16(uint32_t address) const;
@@ -57,7 +61,11 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
         [[nodiscard]] bool freeAllocation(uint32_t address);
-        [[nodiscard]] uint32_t maxFreeMemory() const;
+        [[nodiscard]] uint32_t allocateHigh(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] uint32_t maxFreeMemory() const;   // largest free heap block (QueryMaxFreeMemSize)
+        [[nodiscard]] uint32_t totalFreeMemory() const; // sum of free heap blocks (QueryTotalFreeMemSize)
+        // True when [address, address+size) lies in physical IOP RAM. SIF DMA can move any RAM, owned or not.
+        [[nodiscard]] static bool isRamRange(uint32_t address, size_t size) noexcept;
         [[nodiscard]] std::optional<Allocation> allocationContaining(uint32_t address) const;
 
         [[nodiscard]] uint32_t interruptStatus() const noexcept { return m_interruptStatus; }
@@ -87,5 +95,7 @@ namespace ps2x::iop::detail
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;
         std::optional<DmaStart> m_dmaStart;
+        IopSio2 *m_sio2 = nullptr;
+        IopSpu2 *m_spu2 = nullptr;
     };
 }

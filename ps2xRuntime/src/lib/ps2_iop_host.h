@@ -62,6 +62,7 @@ public:
                       ps2x::iop::GuestBuffer receive) override;
 
     std::string hostPath(ps2x::iop::HostPathKind kind) const override;
+    std::optional<bool> readDiscSectors(uint32_t lbn,uint32_t sectors,void *destination,size_t bytes) override;
     std::string translateGuestPath(std::string_view path) const override;
     uint64_t openHostFile(std::string_view path) override;
     bool hostFileSize(uint64_t handle, uint64_t &size) const override;
@@ -73,6 +74,7 @@ public:
     void closeHostFile(uint64_t handle) override;
 
     int32_t memoryCard(const ps2x::iop::MemoryCardRequest &request) override;
+    bool readPad(uint32_t port, ps2x::iop::PadInputState &state) override;
 
     bool hasGuestFunction(uint32_t address) const override;
     bool invokeGuestFunction(uint64_t callToken,

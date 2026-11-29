@@ -2571,3 +2571,6 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 }
+
+// Host MPEG-2 decoder in IPU macroblock layouts (ps2x::mpeg::Raw8Decoder), used by game movie overrides.
+#include "MpegRaw8Decoder.inl"

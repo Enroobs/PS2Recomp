@@ -3,6 +3,8 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1124,6 +1126,11 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if(address == 0x1000F000u) // INTC_STAT: write-one-to-clear latched sources
+    {
+        m_ioRegisters[address] &= ~value;
+        return true;
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1244,6 +1251,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             vif1_regs.mark = value & 0xFFFFu;
             vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
             break;
+        case 0x10003C20u:
+            vif1_regs.err = value & 0x7u;
+            break;
         case 0x10003C40u:
             vif1_regs.cycle = value & 0xFFFFu;
             break;
@@ -1344,7 +1354,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // Runaway guard only. Real frames exceed 4096 tags (AE3 sends every text glyph
+                    // as its own small chain entry), and a truncated chain loses the trailing
+                    // MARK+interrupt the game waits for, so the bound must be far above any frame.
+                    const int kMaxChainTags = 1 << 20;
                     std::vector<uint8_t> chainBuf;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1402,6 +1415,34 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         channelBase == 0x10009000u || channelBase == 0x10008000u;
                     const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
 
+                    // Opt-in diagnostic: PS2X_DMA_CHAIN_TRACE=<seconds> logs every DMAtag of the first
+                    // VIF1 chain started after that time (dma_chain_trace.txt) and snapshots EE RAM
+                    // (ee_ram_chain.bin) at that moment.
+                    std::FILE *chainTrace = nullptr;
+                    if (channelBase == 0x10009000u)
+                    {
+                        static const double s_chainTraceAfter = []() {
+                            const char *value = std::getenv("PS2X_DMA_CHAIN_TRACE");
+                            return value ? std::atof(value) : -1.0;
+                        }();
+                        static const auto s_chainTraceStart = std::chrono::steady_clock::now();
+                        static bool s_chainTraceDone = false;
+                        if (s_chainTraceAfter >= 0.0 && !s_chainTraceDone &&
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - s_chainTraceStart).count() >=
+                                s_chainTraceAfter)
+                        {
+                            s_chainTraceDone = true;
+                            chainTrace = std::fopen("dma_chain_trace.txt", "w");
+                            if (std::FILE *ram = std::fopen("ee_ram_chain.bin", "wb"))
+                            {
+                                std::fwrite(m_rdram, 1, PS2_RAM_SIZE, ram);
+                                std::fclose(ram);
+                            }
+                            if (chainTrace != nullptr)
+                                std::fprintf(chainTrace, "chcr=%08x tadr=%08x asr0=%08x asr1=%08x%c", chcr, tagAddr, asr0, asr1, 10);
+                        }
+                    }
+
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
 
@@ -1441,6 +1482,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         uint32_t addr = static_cast<uint32_t>((tag >> 32) & 0x7FFFFFFF);
                         lastTagUpper = static_cast<uint32_t>((tag >> 16) & 0xFFFFu);
                         ++tagsProcessed;
+                        if (chainTrace != nullptr)
+                        {
+                            uint32_t vifWords[2];
+                            std::memcpy(vifWords, tp + 8, sizeof(vifWords));
+                            std::fprintf(chainTrace, "tag@%08x id=%u qwc=%u addr=%08x irq=%d vif=%08x,%08x out=%zu%c", tagAddr, id,
+                                         static_cast<unsigned>(tagQwc), addr, irq ? 1 : 0, vifWords[0], vifWords[1],
+                                         chainBuf.size(), 10);
+                        }
 
                         uint32_t dataAddr = 0;
                         bool hasPayload = (tagQwc > 0);
@@ -1521,6 +1570,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                     }
 
+                    if (chainTrace != nullptr)
+                        std::fclose(chainTrace);
+
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
@@ -1592,8 +1644,78 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
         return false;
 
     const uint32_t mode = (chcr >> 2u) & 0x3u;
+    if (mode == 1u && channelBase == kSprFromChannel)
+    {
+        // fromSPR destination chain: the DMAtags sit in the scratchpad stream itself. Each tag
+        // gives QWC and the main-memory destination (ADDR); its payload follows it in the
+        // scratchpad and the tag is not transferred. ID 0 (cnts) and 1 (cnt) continue with the
+        // tag after the payload, ID 7 (end) finishes after its payload. AE3 skins meshes in the
+        // scratchpad and ships positions and normals to the frame packet this way (0x3BA2A0).
+        uint32_t sadr = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
+        uint32_t madr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
+        uint32_t lastTagUpper = (chcr >> 16u) & 0xFFFFu;
+        const bool tagInterruptEnabled = (chcr & (1u << 7u)) != 0u;
+        bool finished = false;
+        for (uint32_t tags = 0u; tags < 4096u && !finished; ++tags)
+        {
+            uint64_t tag = 0u;
+            std::memcpy(&tag, m_scratchpad + sadr, sizeof(tag));
+            const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
+            const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+            const bool irq = ((tag >> 31u) & 1u) != 0u;
+            const uint32_t destination = static_cast<uint32_t>((tag >> 32u) & 0x7FFFFFF0u);
+            lastTagUpper = static_cast<uint32_t>((tag >> 16u) & 0xFFFFu);
+            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
+
+            uint32_t mainOffset = 0u;
+            try
+            {
+                mainOffset = translateAddress(destination);
+            }
+            catch (const std::exception &)
+            {
+                break;
+            }
+            const uint32_t byteCount = tagQwc * 16u;
+            if (mainOffset > PS2_RAM_SIZE || byteCount > PS2_RAM_SIZE - mainOffset)
+                break;
+
+            uint32_t copied = 0u;
+            while (copied < byteCount)
+            {
+                const uint32_t chunk = std::min(byteCount - copied, PS2_SCRATCHPAD_SIZE - sadr);
+                std::memcpy(m_rdram + mainOffset + copied, m_scratchpad + sadr, chunk);
+                copied += chunk;
+                sadr = (sadr + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
+            }
+            if (byteCount != 0u)
+                markModified(mainOffset, byteCount);
+            madr = (destination + byteCount) & 0x7FFFFFF0u;
+
+            if (id == 7u || (irq && tagInterruptEnabled))
+                finished = true;
+            else if (id != 0u && id != 1u)
+                break; // not a destination-chain tag: stop rather than walk garbage
+        }
+
+        m_ioRegisters[channelBase + 0x10u] = madr;
+        m_ioRegisters[channelBase + 0x20u] = 0u;
+        m_ioRegisters[channelBase + 0x80u] = sadr;
+        m_ioRegisters[channelBase] = (m_ioRegisters[channelBase] & 0x0000FFFFu) | (lastTagUpper << 16u);
+        completeDmacChannel(channelBase, 8u);
+        return true;
+    }
     if (mode != 0u)
+    {
+        static bool s_reported = false;
+        if (!s_reported)
+        {
+            s_reported = true;
+            std::fprintf(stderr, "[DMA:spr] unsupported scratchpad DMA mode %u on channel 0x%08x (chcr=0x%08x)\n",
+                         mode, channelBase, chcr);
+        }
         return false;
+    }
 
     const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
     const uint32_t byteCount = qwc * 16u;
@@ -2280,6 +2402,26 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    // VIF commands update live device state, not the CPU-write shadow map.
+    switch(address)
+    {
+    case 0x10003C00u: return vif1_regs.stat;
+    case 0x10003C10u: return vif1_regs.fbrst;
+    case 0x10003C20u: return vif1_regs.err;
+    case 0x10003C30u: return vif1_regs.mark;
+    case 0x10003C40u: return vif1_regs.cycle;
+    case 0x10003C50u: return vif1_regs.mode;
+    case 0x10003C60u: return vif1_regs.num;
+    case 0x10003C70u: return vif1_regs.mask;
+    case 0x10003C80u: return vif1_regs.code;
+    case 0x10003C90u: return vif1_regs.itops;
+    case 0x10003CA0u: return vif1_regs.base;
+    case 0x10003CB0u: return vif1_regs.ofst;
+    case 0x10003CC0u: return vif1_regs.tops;
+    case 0x10003CD0u: return vif1_regs.itop;
+    case 0x10003CE0u: return vif1_regs.top;
+    default: break;
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))

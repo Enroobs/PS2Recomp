@@ -41,6 +41,8 @@ namespace ps2x::iop::detail
         uint32_t waitMode = 0;
         uint32_t waitResultAddress = 0;
         int wakeupCount = 0;
+        bool exitedExplicitly = false;
+        uint64_t instructionsRun = 0; // diagnostics: instructions executed in this thread's slices
     };
 
     class IopKernel
@@ -57,6 +59,18 @@ namespace ps2x::iop::detail
         [[nodiscard]] int createInternalEventFlag(uint32_t attr, uint32_t option, uint32_t bits);
         [[nodiscard]] bool setInternalEventFlag(int id, uint32_t bits);
 
+        // Loader-owned context: module_start may block on ordinary IOP workers.
+        [[nodiscard]] int createModuleStartThread(uint32_t entry, uint32_t gp,
+            uint32_t argc, uint32_t argv);
+        // borrowedStackTop != 0: run on that stack (owned by a sleeping server thread; never freed here).
+        [[nodiscard]] int createRpcCallThread(uint32_t entry, uint32_t gp,
+            uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t borrowedStackTop = 0u);
+        [[nodiscard]] const IopThread *findThread(int id) const noexcept;
+        void releaseModuleStartThread(int id);
+        void suspendModuleStartThread(int id) noexcept;
+        [[nodiscard]] int currentThreadId() const noexcept;
+        void restoreCurrentThread(int id) noexcept;
+
         void sleepCurrent(IopCpuState &cpu);
         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
 
@@ -67,6 +81,7 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        [[nodiscard]] const std::map<int, IopThread> &threads() const noexcept { return m_threads; }
 
     private:
         struct Semaphore

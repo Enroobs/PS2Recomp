@@ -183,12 +183,238 @@ namespace
         std::memcpy(&value, rdram + addr, sizeof(value));
         return value;
     }
+
+    constexpr uint32_t kAbortRpcSid = 0x20000417u;
+    constexpr uint32_t kAbortRpcEntry = 0x00111000u, kAbortRpcResume = 0x00111010u;
+    constexpr uint32_t kAbortRpcCallback = 0x00111020u, kAbortRpcFallback = 0x00111030u;
+    constexpr uint32_t kAbortRpcQueue = 0x37000u, kAbortRpcServer = 0x37100u;
+    constexpr uint32_t kAbortRpcClient = 0x37200u, kAbortRpcBuffer = 0x37300u;
+    constexpr uint32_t kAbortRpcSend = 0x37400u, kAbortRpcReceive = 0x37500u, kAbortRpcSema = 0x37600u;
+    constexpr uint32_t kAbortRpcArgument = 0x5A5A4170u;
+    constexpr uint32_t kNativeReply = 0x00410041u, kPartialReply = 0xBAD04100u, kFallbackReply = 0xFA11BAC0u;
+
+    struct AbortRpcRun
+    {
+        uint32_t function = 0u, mode = 0u;
+        bool withCallback = false;
+        int32_t result = 123, busy = 123, semaphore = -1;
+        std::array<int32_t, 3> polls{123, 123, 123};
+        uint32_t resumed = 0u, callbacks = 0u, fallbackCalls = 0u, callbackArgument = 0u;
+    } g_abortRpcRun;
+
+    void abortRpcCallback(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++g_abortRpcRun.callbacks;
+        g_abortRpcRun.callbackArgument = ::getRegU32(ctx, 4);
+        ctx->pc = 0u;
+    }
+
+    void abortRpcFallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        ++g_abortRpcRun.fallbackCalls;
+        writeGuestU32(rdram, kAbortRpcBuffer, kFallbackReply);
+        setRegU32(*ctx, 2, kAbortRpcBuffer);
+        ctx->pc = 0u;
+    }
+
+    void abortRpcEntry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Create the completion semaphore after scheduler.reset(), which clears EE semaphores.
+        const std::array<uint32_t, 6> sema{0u, 4u, 0u, 0u, 0u, 0u};
+        std::memcpy(rdram + kAbortRpcSema, sema.data(), sizeof(sema));
+        setRegU32(*ctx, 4, kAbortRpcSema);
+        CreateSema(rdram, ctx, runtime);
+        g_abortRpcRun.semaphore = getRegS32(*ctx, 2);
+        auto client = readGuestStruct<SifRpcClientData>(rdram, kAbortRpcClient);
+        client.hdr.sema_id = g_abortRpcRun.semaphore;
+        writeGuestStruct(rdram, kAbortRpcClient, client);
+        setRegU32(*ctx, 4, kAbortRpcClient);
+        setRegU32(*ctx, 5, g_abortRpcRun.function);
+        setRegU32(*ctx, 6, g_abortRpcRun.mode);
+        setRegU32(*ctx, 7, kAbortRpcSend);
+        setRegU32(*ctx, 8, 8u);
+        setRegU32(*ctx, 9, kAbortRpcReceive);
+        setRegU32(*ctx, 10, 8u);
+        setRegU32(*ctx, 11, g_abortRpcRun.withCallback ? kAbortRpcCallback : 0u);
+        setRegU32(*ctx, 29, K_STACK_ADDR);
+        writeGuestU32(rdram, K_STACK_ADDR, kAbortRpcArgument);
+        ctx->pc = kAbortRpcResume;
+        SifCallRpc(rdram, ctx, runtime);
+    }
+
+    void abortRpcResume(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_abortRpcRun.resumed;
+        g_abortRpcRun.result = getRegS32(*ctx, 2);
+        setRegU32(*ctx, 4, kAbortRpcClient);
+        SifCheckStatRpc(rdram, ctx, runtime);
+        g_abortRpcRun.busy = getRegS32(*ctx, 2);
+        for (auto &poll : g_abortRpcRun.polls)
+        {
+            setRegU32(*ctx, 4, static_cast<uint32_t>(g_abortRpcRun.semaphore));
+            PollSema(rdram, ctx, runtime);
+            poll = getRegS32(*ctx, 2);
+        }
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    ps2x::iop::ModuleLoadResult loadAbortRpcIrx(TestEnv &env, bool abortHandler)
+    {
+        // Same flat ELF/import-registration pattern as the IOP smoke fixture. No files or cards.
+        const std::array<uint32_t, 13> elf{
+            0x464C457Fu, 0x00010101u, 0u, 0u, 0x00080002u, 1u, 0x10000u,
+            52u, 0u, 0u, 0x00200034u, 1u, 0u};
+        const std::array<uint32_t, 8> program{1u, 0x100u, 0x10000u, 0x10000u, 0x500u, 0x500u, 7u, 4u};
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu, // stack frame, saved ra
+            0x3C040001u, 0x34840200u, // server data
+            0x3C050000u | (kAbortRpcSid >> 16u), 0x34A50000u | (kAbortRpcSid & 0xFFFFu),
+            0x3C060001u, 0x34C60300u, 0x3C070001u, 0x34E70400u,
+            0xAFA00010u, 0xAFA00014u, 0xAFA00018u,
+            0x0C004045u, 0u, // jal 0x10114 (sceSifRegisterRpc)
+            0x8FBF001Cu, 0u, 0x27BD0020u, 0x03E00008u, 0x24020002u,
+        };
+        const uint32_t sifcmd[] = {
+            0x41E00000u, 0u, 0x101u, 0x63666973u, 0x0000646Du,
+            0x03E00008u, 0x24000011u, 0u, 0u};
+        const uint32_t thbase[] = {
+            0x41E00000u, 0u, 0x101u, 0x61626874u, 0x00006573u,
+            0x03E00008u, 0x24000008u, 0u, 0u};
+        const uint32_t reply = abortHandler ? kPartialReply : kNativeReply;
+        const uint32_t handler[] = {
+            0x3C080001u, 0x8D090480u, 0u, 0x25290001u, 0xAD090480u, // execution counter
+            0x3C020001u, 0x34420400u,
+            0x3C090000u | (reply >> 16u), 0x35290000u | (reply & 0xFFFFu), 0xAC490000u,
+            abortHandler ? 0x08004065u : 0x03E00008u, 0u, // j ExitThread at 0x10194, original ra unchanged
+        };
+        static_assert(sizeof(entry) <= 0x100u && sizeof(sifcmd) <= 0x80u && sizeof(thbase) <= 0x80u);
+        std::array<uint8_t, 0x600> image{};
+        std::memcpy(image.data(), elf.data(), sizeof(elf));
+        std::memcpy(image.data() + sizeof(elf), program.data(), sizeof(program));
+        std::memcpy(image.data() + 0x100u, entry, sizeof(entry));
+        std::memcpy(image.data() + 0x200u, sifcmd, sizeof(sifcmd));
+        std::memcpy(image.data() + 0x280u, thbase, sizeof(thbase));
+        std::memcpy(image.data() + 0x400u, handler, sizeof(handler));
+        std::memcpy(env.runtime.memory().getRDRAM() + 0x70000u, image.data(), image.size());
+        return env.runtime.loadIopModuleBuffer(0x70000u);
+    }
+
+    void runAbortRpcScenario(TestCase &t, unsigned variant, uint32_t mode, bool withCallback)
+    {
+        // 0: native abort; 1: native success; 2: legitimate HLE/no-signal near match; 3: EE fallback control.
+        TestEnv env;
+        g_abortRpcRun = {};
+        g_abortRpcRun.mode = mode;
+        g_abortRpcRun.withCallback = withCallback;
+        uint32_t sid = kAbortRpcSid;
+        if (variant < 2u)
+        {
+            const auto loaded = loadAbortRpcIrx(env, variant == 0u);
+            t.IsTrue(loaded.handled && loaded.moduleId > 0 && loaded.startResult == 2,
+                     "native runtime-abort fixture must register its RPC handler");
+            if (loaded.moduleId <= 0) return;
+            t.IsTrue(PS2IopTransport::hasEmulatedRpcServer(&env.runtime, sid), "native SID must not use an HLE stand-in");
+        }
+        else if (variant == 2u)
+        {
+            sid = 0x80001300u;
+            g_abortRpcRun.function = 0x80001363u;
+            t.IsTrue(env.runtime.loadIopModule("rom0:DBCMAN").moduleId > 0, "near-match HLE route must load");
+            const auto nearMatch = callIop(env, sid, g_abortRpcRun.function, 0u, 0u, 0u, 0u);
+            t.IsTrue(nearMatch.handled && !nearMatch.signalCompletion && !nearMatch.signalNowaitCompletion &&
+                     nearMatch.callbackPolicy == ps2x::iop::CallbackPolicy::RuntimeDefault,
+                     "near-match control must really be handled without completion signals");
+        }
+        else sid = 0x20000418u;
+        env.runtime.registerFunction(kAbortRpcEntry, abortRpcEntry);
+        env.runtime.registerFunction(kAbortRpcResume, abortRpcResume);
+        env.runtime.registerFunction(kAbortRpcCallback, abortRpcCallback);
+        env.runtime.registerFunction(kAbortRpcFallback, abortRpcFallback);
+        SifInitRpc(env.rdram.data(), &env.ctx, &env.runtime);
+        setRegU32(env.ctx, 4, kAbortRpcQueue); setRegU32(env.ctx, 5, 1u);
+        SifSetRpcQueue(env.rdram.data(), &env.ctx, &env.runtime);
+        setRegU32(env.ctx, 29, K_STACK_ADDR);
+        writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x10u, 0u);
+        writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x14u, 0u);
+        writeGuestU32(env.rdram.data(), K_STACK_ADDR + 0x18u, kAbortRpcQueue);
+        setRegU32(env.ctx, 4, kAbortRpcServer); setRegU32(env.ctx, 5, sid);
+        setRegU32(env.ctx, 6, variant == 2u ? 0u : kAbortRpcFallback);
+        setRegU32(env.ctx, 7, kAbortRpcBuffer);
+        SifRegisterRpc(env.rdram.data(), &env.ctx, &env.runtime);
+        setRegU32(env.ctx, 4, kAbortRpcClient); setRegU32(env.ctx, 5, sid); setRegU32(env.ctx, 6, 0u);
+        SifBindRpc(env.rdram.data(), &env.ctx, &env.runtime);
+        const auto client = readGuestStruct<SifRpcClientData>(env.rdram.data(), kAbortRpcClient);
+        t.Equals(client.server, kAbortRpcServer, "runtime fixture must bind its real EE descriptor");
+        const std::array<uint32_t, 2> payload{0x1234ABCDu, 0x76543210u};
+        std::memcpy(env.rdram.data() + kAbortRpcSend, payload.data(), sizeof(payload));
+        std::array<uint8_t, 32> expected{};
+        expected.fill(0xA5u);
+        std::memcpy(env.rdram.data() + kAbortRpcReceive - 8u, expected.data(), expected.size());
+        if (variant != 0u)
+        {
+            const std::array<uint32_t, 2> reply{
+                variant == 1u ? kNativeReply : variant == 2u ? 0x0310u : kFallbackReply,
+                variant == 2u ? 0x0310u : payload[1]};
+            std::memcpy(expected.data() + 8u, reply.data(), sizeof(reply));
+        }
+        R5900Context main{};
+        main.pc = kAbortRpcEntry;
+        env.runtime.eeScheduler().reset(env.rdram.data(), main);
+        env.runtime.eeScheduler().run();
+        t.Equals(g_abortRpcRun.result, variant == 0u ? -1 : KE_OK,
+                 "aborted native RPC must return -1, while success and near matches remain successful");
+        t.Equals(g_abortRpcRun.resumed, 1u, "RPC syscall caller must resume exactly once");
+        t.Equals(g_abortRpcRun.busy, 0, "RPC abort must clear client busy as error cleanup");
+        t.IsTrue(std::memcmp(env.rdram.data() + kAbortRpcReceive - 8u, expected.data(), expected.size()) == 0,
+                 "RPC must preserve aborted receive bytes and guards, or return only the successful bounded reply");
+        t.Equals(g_abortRpcRun.fallbackCalls, variant == 3u ? 1u : 0u,
+                 "native abort/success must not enter EE fallback; unhandled control must still dispatch it");
+        const uint32_t expectedCallbacks = variant != 0u && withCallback ? 1u : 0u;
+        t.Equals(g_abortRpcRun.callbacks, expectedCallbacks, "aborted RPC must not call its registered end function");
+        t.Equals(g_abortRpcRun.callbackArgument, expectedCallbacks != 0u ? kAbortRpcArgument : 0u,
+                 "successful end callback must retain its parameter");
+        t.IsTrue(g_abortRpcRun.semaphore > 0, "completion semaphore must be valid, not an invalid-ID false negative");
+        const unsigned signals = variant == 1u ? ((mode & K_SIF_RPC_MODE_NOWAIT) != 0u ? 2u : 1u) : 0u;
+        for (unsigned i = 0; i < g_abortRpcRun.polls.size(); ++i)
+            t.Equals(g_abortRpcRun.polls[i], i < signals ? KE_OK : KE_SEMA_ZERO,
+                     "abort/no-signal near match must not signal completion; native success keeps existing signaling");
+        if (variant < 2u)
+        {
+            uint32_t executions = 0u;
+            t.IsTrue(env.runtime.readIopMemory(0x10480u, &executions, sizeof(executions)) && executions == 1u,
+                     "native handler must actually execute exactly once before return/abort");
+        }
+    }
 }
 
 void register_ps2_sif_rpc_tests()
 {
     MiniTest::Case("PS2SifRpc", [](TestCase &tc)
     {
+        tc.Run("native RPC abort returns an error without publishing completion", [](TestCase &t)
+        {
+            for (const uint32_t mode : {0u, K_SIF_RPC_MODE_NOWAIT})
+                for (const bool callback : {false, true}) runAbortRpcScenario(t, 0u, mode, callback);
+        });
+
+        tc.Run("native RPC success preserves replies callbacks and completion", [](TestCase &t)
+        {
+            for (const uint32_t mode : {0u, K_SIF_RPC_MODE_NOWAIT})
+                for (const bool callback : {false, true}) runAbortRpcScenario(t, 1u, mode, callback);
+        });
+
+        tc.Run("handled no-signal RPC near match is not treated as an abort", [](TestCase &t)
+        {
+            for (const uint32_t mode : {0u, K_SIF_RPC_MODE_NOWAIT})
+                for (const bool callback : {false, true}) runAbortRpcScenario(t, 2u, mode, callback);
+        });
+
+        tc.Run("unhandled RPC still dispatches the registered EE fallback", [](TestCase &t)
+        {
+            runAbortRpcScenario(t, 3u, K_SIF_RPC_MODE_NOWAIT, true);
+        });
+
         tc.Run("SifInitRpc does not reset the running IOP", [](TestCase &t)
         {
             TestEnv env;

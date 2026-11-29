@@ -224,5 +224,65 @@ void register_ps2_float_semantics_tests()
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
         });
+
+        tc.Run("SQRT.S reads its operand from ft (sqrt.s fd, ft; fs is zero)", [](TestCase &t)
+        {
+            CodeGenerator gen({}, {});
+            // 0x460c0304 = sqrt.s $f12, $f12 as encoded by the EE: ft=12, fs=0, fd=12.
+            const std::string a = gen.translateInstruction(makeCop1S(COP1_S_SQRT, 12, 0, 12));
+            t.IsTrue(a.find("ctx->f[12] = FPU_SQRT_S(ctx->f[12])") != std::string::npos,
+                     "sqrt.s f12, f12 must read f12, not f0, but got: " + a);
+            const std::string b = gen.translateInstruction(makeCop1S(COP1_S_SQRT, 2, 0, 7));
+            t.IsTrue(b.find("ctx->f[2] = FPU_SQRT_S(ctx->f[7])") != std::string::npos,
+                     "sqrt.s f2, f7 must read f7 but got: " + b);
+        });
+
+        tc.Run("MMI exchange permutations match the EE definitions", [](TestCase &t)
+        {
+            const __m128i words = _mm_setr_epi32(0x00000000, 0x11111111, 0x22222222, 0x33333333);
+            auto word = [](__m128i v, int i) {
+                alignas(16) uint32_t w[4];
+                _mm_store_si128(reinterpret_cast<__m128i *>(w), v);
+                return w[i];
+            };
+            const __m128i pexcw = PS2_PEXCW(words);
+            t.Equals(word(pexcw, 0), 0x00000000u, "PEXCW w0");
+            t.Equals(word(pexcw, 1), 0x22222222u, "PEXCW w1 = rt.w2");
+            t.Equals(word(pexcw, 2), 0x11111111u, "PEXCW w2 = rt.w1");
+            t.Equals(word(pexcw, 3), 0x33333333u, "PEXCW w3");
+            const __m128i pexew = PS2_PEXEW(words);
+            t.Equals(word(pexew, 0), 0x22222222u, "PEXEW w0 = rt.w2");
+            t.Equals(word(pexew, 1), 0x11111111u, "PEXEW w1");
+            t.Equals(word(pexew, 2), 0x00000000u, "PEXEW w2 = rt.w0");
+            t.Equals(word(pexew, 3), 0x33333333u, "PEXEW w3");
+
+            const __m128i halves = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+            auto half = [](__m128i v, int i) {
+                alignas(16) uint16_t h[8];
+                _mm_store_si128(reinterpret_cast<__m128i *>(h), v);
+                return static_cast<uint32_t>(h[i]);
+            };
+            const uint32_t expectEh[8] = {2, 1, 0, 3, 6, 5, 4, 7};
+            const uint32_t expectCh[8] = {0, 2, 1, 3, 4, 6, 5, 7};
+            const __m128i pexeh = PS2_PEXEH(halves);
+            const __m128i pexch = PS2_PEXCH(halves);
+            for (int i = 0; i < 8; ++i)
+            {
+                t.Equals(half(pexeh, i), expectEh[i], "PEXEH halfword " + std::to_string(i));
+                t.Equals(half(pexch, i), expectCh[i], "PEXCH halfword " + std::to_string(i));
+            }
+
+            CodeGenerator gen({}, {});
+            Instruction inst{};
+            inst.isMMI = true;
+            inst.opcode = OPCODE_MMI;
+            inst.function = MMI_MMI3;
+            inst.sa = MMI3_PEXCW;
+            inst.rd = 3;
+            inst.rt = 5;
+            const std::string out = gen.translateInstruction(inst);
+            t.IsTrue(out.find("PS2_PEXCW(GPR_VEC(ctx, 5))") != std::string::npos,
+                     "PEXCW should translate to PS2_PEXCW but got: " + out);
+        });
     });
 }

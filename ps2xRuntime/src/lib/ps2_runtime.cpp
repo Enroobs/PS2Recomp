@@ -19,13 +19,18 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <chrono>
 #include <atomic>
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+#include <mutex>
+#include <filesystem>
+#include "runtime/gs/gs_display_aspect.h"
 
 namespace ps2_stubs
 {
@@ -40,6 +45,10 @@ namespace ps2_stubs
 static constexpr int FB_WIDTH = 640;
 static constexpr int FB_HEIGHT = 512;
 static constexpr int DEFAULT_DISPLAY_HEIGHT = 448;
+// Last presented picture size (for the end-of-run diagnostic export).
+static uint32_t s_lastPresentedWidth = FB_WIDTH;
+static uint32_t s_lastPresentedHeight = DEFAULT_DISPLAY_HEIGHT;
+static uint32_t s_lastLogicalWidth = FB_WIDTH;
 static constexpr uint32_t DEFAULT_FB_SIZE = FB_WIDTH * FB_HEIGHT * 4;
 static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x10000u);
 #if defined(PLATFORM_VITA)
@@ -371,6 +380,24 @@ namespace
         }
         return out;
     }
+}
+
+// Diagnostic PNG of the presented picture only (the frame texture is 640x512 and its unused area is
+// transparent). Pixels stay exact (evidence; analysis scripts use framebuffer coordinates); set
+// PS2X_DIAGNOSTIC_FRAME_ASPECT=1 to stretch to the PS2's logical display width like the window does.
+static bool ExportPresentedFrame(const Texture2D &tex, uint32_t presentWidth, uint32_t presentHeight,
+                                 uint32_t logicalWidth, const char *name)
+{
+    static const bool s_stretch = std::getenv("PS2X_DIAGNOSTIC_FRAME_ASPECT") != nullptr;
+    Image image = LoadImageFromTexture(tex);
+    const int w = static_cast<int>(std::min<uint32_t>(std::max<uint32_t>(1u, presentWidth), static_cast<uint32_t>(image.width)));
+    const int h = static_cast<int>(std::min<uint32_t>(std::max<uint32_t>(1u, presentHeight), static_cast<uint32_t>(image.height)));
+    ImageCrop(&image, Rectangle{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)});
+    if (s_stretch && logicalWidth != 0u && static_cast<int>(logicalWidth) != w)
+        ImageResize(&image, static_cast<int>(logicalWidth), h);
+    const bool exported = ExportImage(image, name);
+    UnloadImage(image);
+    return exported;
 }
 
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
@@ -713,8 +740,15 @@ bool PS2Runtime::syncCoreSubsystems()
     return true;
 }
 
+namespace
+{
+    // Host window title as given to initialize(); the run loop appends the measured emulation speed to it.
+    std::string s_hostWindowTitle;
+}
+
 bool PS2Runtime::initialize(const char *title)
 {
+    s_hostWindowTitle = title ? title : "";
     try
     {
         if (!m_memory.initialize())
@@ -731,7 +765,8 @@ bool PS2Runtime::initialize(const char *title)
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        const bool diagnosticHidden = std::getenv("PS2X_DIAGNOSTIC_HIDDEN") != nullptr;
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | (diagnosticHidden ? FLAG_WINDOW_HIDDEN : 0));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -757,9 +792,9 @@ bool PS2Runtime::initialize(const char *title)
     return false;
 }
 
-bool PS2Runtime::loadELF(const std::string &elfPath)
+bool PS2Runtime::loadELF(const std::string &elfPath, const std::string &cdImagePath)
 {
-    configureIoPathsFromElf(elfPath);
+    configureIoPathsFromElf(elfPath, cdImagePath);
 
     std::ifstream file(elfPath, std::ios::binary);
     if (!file)
@@ -1049,7 +1084,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
     runtimeIoPaths() = normalized;
 }
 
-void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath, const std::string &cdImagePath)
 {
     IoPaths paths = runtimeIoPaths();
     paths.elfPath = normalizeAbsolutePath(std::filesystem::path(elfPath));
@@ -1063,6 +1098,19 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
         paths.hostRoot = paths.elfDirectory;
         paths.cdRoot = paths.elfDirectory;
         paths.mcRoot = paths.elfDirectory / "mc0";
+    }
+
+    // PS2X_MEMCARD_DIR: folder used as the slot-1 memory card (slot 2 is its "mc1" sibling when the
+    // leaf is "mc0"). Without it the card sits beside the ELF, which for a disc-dump fixture is one
+    // shared place for every launcher and every diagnostic run.
+    if (const char *cardDirectory = std::getenv("PS2X_MEMCARD_DIR"); cardDirectory && *cardDirectory)
+    {
+        paths.mcRoot = normalizeAbsolutePath(std::filesystem::path(cardDirectory));
+    }
+
+    if (!cdImagePath.empty())
+    {
+        paths.cdImage = normalizeAbsolutePath(std::filesystem::path(cdImagePath));
     }
 
     setIoPaths(paths);
@@ -1191,7 +1239,8 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
                                        GuestBranchKind kind,
                                        const char *debugName)
 {
-    const MissingFunctionPolicy policy = missingFunctionPolicy();
+    const MissingFunctionPolicy policy = std::getenv("PS2X_DIAGNOSTIC_STOP_ON_MISSING")
+        ? MissingFunctionPolicy::Stop : missingFunctionPolicy();
     const bool firstReport = !m_missingFunctionReported.exchange(true, std::memory_order_acq_rel);
 
     const uint32_t pc = ctx->pc;
@@ -1342,6 +1391,103 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+namespace
+{
+    // Temporary diagnostic instrumentation (2026-08-03): logs every guest
+    // indirect call (JALR to a runtime-computed target) dispatched through
+    // dispatchGuestBranch, since these are invisible to static J/JAL
+    // disassembly scans. Added while investigating the
+    // PC=0x4391f8 stall.
+    void logIndirectCallForDiagnostics(uint32_t sourcePc, uint32_t targetPc)
+    {
+        // Opt-in (PS2X_INDIRECT_CALL_TRACE): the per-call mutex, write and flush cost real time
+        // on every indirect call and the file grows by ~2 MB per second of play.
+        static const bool s_enabled = std::getenv("PS2X_INDIRECT_CALL_TRACE") != nullptr;
+        if (!s_enabled)
+            return;
+        static std::mutex s_mutex;
+        std::lock_guard<std::mutex> lock(s_mutex);
+        static std::ofstream s_stream = []()
+        {
+            std::filesystem::path dir = std::filesystem::current_path() / "ps2_debug_dumps";
+            std::filesystem::create_directories(dir);
+            return std::ofstream(dir / "indirect_call_trace.txt", std::ios::app);
+        }();
+        if (s_stream.is_open())
+        {
+            // Flush every line. These traces are most valuable immediately
+            // before an abnormal termination, and a buffered tail is silently
+            // lost exactly then - which previously made a crashing run look
+            // like it had stopped earlier than it really did.
+            s_stream << "source=0x" << std::hex << sourcePc
+                      << " target=0x" << targetPc << std::dec << std::endl;
+        }
+    }
+}
+
+// Temporary diagnostic instrumentation (2026-08-03): see the declaration
+// in ps2_runtime.h. Logs any
+// guest write landing in the watched address range, regardless of how
+// the writing instruction computed its address (catches writes an
+// indirect-call/J-JAL-based trace would miss).
+namespace
+{
+    // PS2X_WRITE_WATCH=<loHex>:<hiHex> arms the guest write watch before any guest code runs.
+    const bool s_writeWatchConfigured = []() {
+        if (const char *spec = std::getenv("PS2X_WRITE_WATCH"))
+        {
+            unsigned lo = 0u, hi = 0u;
+            if (std::sscanf(spec, "%x:%x", &lo, &hi) == 2 && hi > lo)
+            {
+                g_ps2WriteWatchLo = lo;
+                g_ps2WriteWatchHi = hi;
+                return true;
+            }
+        }
+        return false;
+    }();
+}
+
+void logGuestWriteForDiagnostics(uint32_t guestAddr,
+                                 uint32_t size,
+                                 uint64_t valueLo,
+                                 uint64_t valueHi,
+                                 const char *op,
+                                 uint32_t pc)
+{
+    static std::mutex s_mutex;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    static std::ofstream s_stream = []()
+    {
+        std::filesystem::path dir = std::filesystem::current_path() / "ps2_debug_dumps";
+        std::filesystem::create_directories(dir);
+        return std::ofstream(dir / "memory_write_trace.txt", std::ios::app);
+    }();
+    if (s_stream.is_open())
+    {
+        s_stream << "pc=0x" << std::hex << pc
+                  << " op=" << op
+                  << " addr=0x" << guestAddr
+                  << " size=" << std::dec << size
+                  << " lo=0x" << std::hex << valueLo
+                  << " hi=0x" << valueHi << std::dec << "\n";
+        s_stream.flush();
+    }
+}
+
+namespace
+{
+    // Counts control transfers that leave a generated function WITHOUT it having returned:
+    // checkpoint yields (the host stack unwinds to the scheduler, to be resumed at ctx->pc)
+    // and tail jumps. dispatchGuestBranch uses it to tell such an unwind apart from a callee
+    // that finished without touching ctx->pc. Without it, a yield whose resume pc equals the
+    // callee's own entry - a recursive call to itself, or a loop whose head is the function's
+    // first instruction - was mistaken for a completed call: the caller carried on with the
+    // callee's frame still allocated and its saved registers not restored (AE3: FUN_003b9310
+    // recursing through 0x3B9088 while the timer interrupt was pending).
+    thread_local uint64_t t_guestTransferEpoch = 0u;
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1350,6 +1496,11 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      GuestBranchKind kind,
                                      const char *debugName)
 {
+    if (kind == GuestBranchKind::IndirectCall)
+    {
+        logIndirectCallForDiagnostics(sourcePc, targetPc);
+    }
+
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
@@ -1358,6 +1509,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // this charge bounds straight-line call chains that have no local loop.
     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
     {
+        // A return/jump that yields here is resumed later by the scheduler, which can then only
+        // report "source == target". Report a non-code target now, while the real source pc
+        // (the jr/j instruction) is still known.
+        if (!isCall && !hasFunction(targetPc))
+        {
+            reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+        }
+        ++t_guestTransferEpoch;
         return false;
     }
 
@@ -1368,6 +1527,10 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
 
+        if (kind != GuestBranchKind::Return)
+        {
+            ++t_guestTransferEpoch; // tail jump: control does not come back to the caller
+        }
         ctx->pc = targetPc;
         return false;
     }
@@ -1396,14 +1559,163 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint32_t entrySp = GPR_U32(ctx, 29);
+    static const bool stackProbe = std::getenv("PS2X_BRANCH_STACK_PROBE") != nullptr;
+    static const uint32_t traceMin = []() {
+        const char *value = std::getenv("PS2X_BRANCH_TRACE_MIN");
+        return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+    }();
+    static const uint32_t traceMax = []() {
+        const char *value = std::getenv("PS2X_BRANCH_TRACE_MAX");
+        return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+    }();
+    static const uint32_t stopSource = []() {
+        const char *value = std::getenv("PS2X_BRANCH_STOP_SOURCE");
+        return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+    }();
+    static const int stopZeroA1Offset = []() {
+        const char *value = std::getenv("PS2X_BRANCH_STOP_ZERO_A1_OFFSET");
+        return value ? static_cast<int>(std::strtol(value, nullptr, 0)) : -1;
+    }();
+    bool stopHere = stopSource != 0u && sourcePc == stopSource;
+    if (stopHere && stopZeroA1Offset >= 0)
+    {
+        const uint32_t base = GPR_U32(ctx, 5);
+        const uint64_t address = uint64_t(base) + uint32_t(stopZeroA1Offset);
+        uint32_t observed = 1u;
+        if (stopZeroA1Offset <= 60 && (stopZeroA1Offset % 4) == 0 && rdram &&
+            address <= PS2_RAM_SIZE - sizeof(observed))
+            std::memcpy(&observed, rdram + address, sizeof(observed));
+        stopHere = observed == 0u;
+    }
+    const bool traceBranch = stopHere || (traceMin != 0u &&
+        ((sourcePc >= traceMin && sourcePc <= traceMax) ||
+         (targetPc >= traceMin && targetPc <= traceMax)));
+    // Opt-in, bounded snapshots at the existing branch trace points. Read
+    // guest RAM directly so diagnostics cannot trigger MMIO side effects.
+    const auto traceBranchData = [&](const char *phase) {
+        static const bool enabled = std::getenv("PS2X_BRANCH_TRACE_DATA") != nullptr;
+        if (!enabled || !traceBranch)
+            return;
+        std::ostringstream line;
+        line << "[branch:data] " << phase << " source=0x" << std::hex << sourcePc
+             << " target=0x" << targetPc;
+        for (uint32_t reg = 0; reg < 32; ++reg)
+            line << " r" << std::dec << reg << "=0x" << std::hex << GPR_U64(ctx, reg);
+        line << '\n';
+        for (const uint32_t reg : {2u, 4u, 5u, 6u, 7u, 16u, 18u, 19u, 22u})
+        {
+            const uint32_t guestAddress = GPR_U32(ctx, reg);
+            const uint32_t segment = guestAddress & 0xE0000000u;
+            if (segment != 0u && segment != 0x20000000u &&
+                segment != 0x80000000u && segment != 0xA0000000u)
+                continue;
+            const uint32_t physical = guestAddress & 0x1FFFFFFFu;
+            if (physical > PS2_RAM_SIZE - 64u)
+                continue;
+            line << "[branch:ram] r" << std::dec << reg << "=0x" << std::hex
+                 << guestAddress << " words=";
+            for (uint32_t offset = 0; offset < 64; offset += 4)
+            {
+                uint32_t word = 0;
+                std::memcpy(&word, rdram + physical + offset, sizeof(word));
+                line << ' ' << word;
+            }
+            line << '\n';
+        }
+        std::cerr << line.str();
+    };
+    const auto observeWatchedWord = [&](const char *phase) {
+        static const uint32_t address = []() {
+            const char *value = std::getenv("PS2X_BRANCH_WATCH_ADDR");
+            return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+        }();
+        static thread_local bool observed = false;
+        static thread_local uint64_t previous = 0;
+        if (address == 0u || address > PS2_RAM_SIZE - sizeof(uint64_t))
+            return;
+        uint64_t current = 0;
+        std::memcpy(&current, rdram + address, sizeof(current));
+        if (!observed || current != previous) {
+            std::cerr << "[branch:watch] " << phase << " source=0x" << std::hex << sourcePc
+                      << " target=0x" << targetPc << " address=0x" << address
+                      << " value=0x" << previous << "->0x" << current
+                      << " sp=0x" << GPR_U32(ctx, 29) << std::dec << std::endl;
+            previous = current;
+            observed = true;
+        }
+    };
+    observeWatchedWord("enter");
+    if (traceBranch)
+        std::cerr << "[branch:enter] source=0x" << std::hex << sourcePc
+                  << " target=0x" << targetPc << " ra=0x" << GPR_U32(ctx, 31)
+                  << " sp=0x" << entrySp << std::dec << std::endl;
+    traceBranchData("enter");
+    if (stopHere)
+    {
+        std::cerr << "[branch:diagnostic-stop] before source=0x" << std::hex
+                  << sourcePc << " target=0x" << targetPc << std::dec << std::endl;
+        requestStop();
+        return false;
+    }
+
+    // Guest call depth maps 1:1 onto host stack depth here, because the target
+    // is invoked as a nested C++ call. Runaway guest recursion therefore shows
+    // up as a host stack overflow with no usable diagnostic. Track the depth so
+    // the cycle is reported and the process stops cleanly instead.
+    static thread_local uint32_t s_branchDepth = 0u;
+    struct BranchDepthGuard
+    {
+        uint32_t &d;
+        explicit BranchDepthGuard(uint32_t &v) : d(v) { ++d; }
+        ~BranchDepthGuard() { --d; }
+    } branchDepthGuard(s_branchDepth);
+
+    constexpr uint32_t kBranchDepthWarn = 2048u;
+    constexpr uint32_t kBranchDepthAbort = 8192u;
+    if (s_branchDepth >= kBranchDepthWarn)
+    {
+        static std::atomic<uint32_t> s_depthLogCount{0u};
+        const uint32_t n = s_depthLogCount.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 64u)
+        {
+            std::cerr << "[GuestBranch:depth] depth=" << s_branchDepth
+                      << " source=0x" << std::hex << sourcePc
+                      << " target=0x" << targetPc << std::dec
+                      << " kind=" << static_cast<int>(kind)
+                      << " (" << (debugName ? debugName : "?") << ")" << std::endl;
+        }
+        if (s_branchDepth >= kBranchDepthAbort)
+        {
+            std::cerr << "[GuestBranch:depth] aborting dispatch at depth "
+                      << s_branchDepth << " to avoid host stack overflow"
+                      << std::endl;
+            ctx->pc = 0u;
+            return false;
+        }
+    }
+
+    const uint64_t transferEpochAtEntry = t_guestTransferEpoch;
     targetFn(rdram, ctx, this);
+    observeWatchedWord("leave");
+    traceBranchData("leave");
+
+    if (traceBranch || (stackProbe && isCall && ctx->pc == fallthroughPc &&
+                       GPR_U32(ctx, 29) != entrySp))
+        std::cerr << "[branch:leave] source=0x" << std::hex << sourcePc
+                  << " target=0x" << targetPc << " pc=0x" << ctx->pc
+                  << " ra=0x" << GPR_U32(ctx, 31) << " sp=0x" << entrySp
+                  << "->0x" << GPR_U32(ctx, 29) << std::dec << std::endl;
 
     if (isStopRequested() || ctx->pc == 0u)
     {
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A callee that never set ctx->pc (a native stub) has returned. That only holds when
+    // nothing yielded or tail-jumped while it ran: otherwise ctx->pc == entryPc means "resume
+    // at this function's entry" and the unwind must continue.
+    if (ctx->pc == entryPc && t_guestTransferEpoch == transferEpochAtEntry)
     {
         ctx->pc = fallthroughPc;
     }
@@ -1468,6 +1780,23 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
     const uint32_t syscallId = (encodedSyscallId != 0u)
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
+
+    // SetupThread declares the root thread's explicit stack before any IRQ
+    // callbacks run. Keep the descending callback arena below that region.
+    // AE3 declares [0x1FA0000, 0x2000000); previously the first IRQ stack
+    // started at 0x1FFFFF0 and overwrote the root frame's saved return address.
+    if (syscallId == 0x3Cu)
+    {
+        const uint32_t stackBase = getRegU32(ctx, 5);
+        const int32_t stackSize = static_cast<int32_t>(getRegU32(ctx, 6));
+        if (stackBase != 0u && stackSize > 0 &&
+            static_cast<uint64_t>(stackBase) + static_cast<uint32_t>(stackSize) <= PS2_RAM_SIZE)
+        {
+            std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+            if (static_cast<uint64_t>(stackBase) + static_cast<uint32_t>(stackSize) > m_asyncCallbackStackFloor)
+                m_asyncCallbackStackTop = std::min(m_asyncCallbackStackTop, stackBase & ~0xFu);
+        }
+    }
 
     if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
@@ -2211,7 +2540,12 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    if (m_eeScheduler->checkpointDue(cycles))
+    {
+        ++t_guestTransferEpoch; // the generated function returns to the scheduler to yield
+        return true;
+    }
+    return false;
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
@@ -2372,8 +2706,12 @@ void PS2Runtime::run()
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
             m_eeScheduler->run();
             uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
-            RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
-                      << " RA=0x" << static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[31], 0)) << std::dec << std::endl);
+            std::cerr << "[run:guest-return] pc=0x" << std::hex << pc
+                      << " nextPc=0x" << m_cpuContext.pc
+                      << " ra=0x" << GPR_U32((&m_cpuContext), 31)
+                      << " sp=0x" << GPR_U32((&m_cpuContext), 29)
+                      << " stop=" << isStopRequested()
+                      << " trace=" << formatDispatchHistory() << std::dec << std::endl;
         }
         catch (const std::exception &e)
         {
@@ -2385,9 +2723,65 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    // Opt-in bounded probe; ordinary interactive launches have no time limit.
+    // The Debug runner needs ~100 s just to reach the intro, hence the 15 min cap.
+    const uint32_t diagnosticSeconds = []() {
+        const char *value = std::getenv("PS2X_DIAGNOSTIC_SECONDS");
+        return value ? std::min(900u, static_cast<uint32_t>(std::strtoul(value, nullptr, 10))) : 0u;
+    }();
+    const auto diagnosticStart = std::chrono::steady_clock::now();
     uint64_t tick = 0;
+    // Speed meter (UI thread, read-only): the EE scheduler raises 60 emulated vblanks per emulated second
+    // (GSRegisters::vsyncTick, atomic), so vblanks per wall second / 60 = fraction of real PS2 speed. DISPFB1 changes
+    // are reported for probes only: AE3 keeps one display buffer, so they do not give the game's frame rate.
+    const uint64_t meterStartVblanks = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
+    auto meterWindowStart = diagnosticStart;
+    uint64_t meterWindowVblanks = meterStartVblanks;
+    uint64_t meterFlips = 0;
+    uint64_t meterWindowFlips = 0;
+    uint64_t meterLastDispfb = m_memory.gs().dispfb1;
+    uint32_t meterReports = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+        if (diagnosticSeconds != 0u &&
+            std::chrono::steady_clock::now() - diagnosticStart >= std::chrono::seconds(diagnosticSeconds))
+        {
+            std::cerr << "[probe:time-limit] seconds=" << diagnosticSeconds << std::endl;
+            requestStop();
+            break;
+        }
+        {
+            const uint64_t dispfb = m_memory.gs().dispfb1;
+            if (dispfb != meterLastDispfb)
+            {
+                meterLastDispfb = dispfb;
+                ++meterFlips;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const double windowSeconds = std::chrono::duration<double>(now - meterWindowStart).count();
+            if (windowSeconds >= 2.0)
+            {
+                const uint64_t vblanks = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
+                const double vblankHz = static_cast<double>(vblanks - meterWindowVblanks) / windowSeconds;
+                const double flipHz = static_cast<double>(meterFlips - meterWindowFlips) / windowSeconds;
+                const double realtimePct = vblankHz * (100.0 / 60.0);
+                char text[160];
+                std::snprintf(text, sizeof(text), "%s - %.0f%% of PS2 speed", s_hostWindowTitle.c_str(), realtimePct);
+                SetWindowTitle(text);
+                if (diagnosticSeconds != 0u && (++meterReports % 5u) == 0u) // probes: one line per ~10 s
+                {
+                    const double totalSeconds = std::chrono::duration<double>(now - diagnosticStart).count();
+                    std::fprintf(stderr, "[probe:speed] second=%.0f vblanks=%llu window_vblank_hz=%.2f window_realtime_pct=%.1f "
+                                         "window_dispfb_changes_hz=%.2f total_realtime_pct=%.1f%c",
+                                 totalSeconds, static_cast<unsigned long long>(vblanks - meterStartVblanks), vblankHz,
+                                 realtimePct, flipHz,
+                                 static_cast<double>(vblanks - meterStartVblanks) / totalSeconds * (100.0 / 60.0), 10);
+                }
+                meterWindowStart = now;
+                meterWindowVblanks = vblanks;
+                meterWindowFlips = meterFlips;
+            }
+        }
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
             if ((tick % 120) == 0)
@@ -2423,15 +2817,49 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        // The CRTC stretches the framebuffer across the scanline (DW in video clocks, MAGH per pixel):
+        // present at the logical width, e.g. AE3's 512-wide frame fills a 640-wide picture.
+        uint32_t logicalWidth = presentWidth;
+        {
+            const GSRegisters &gsRegs = m_memory.gs();
+            logicalWidth = ps2DisplayLogicalWidth(
+                ps2ActiveDisplayRegister(gsRegs.pmode, gsRegs.display1, gsRegs.dispfb1, gsRegs.display2), presentWidth);
+        }
+        s_lastPresentedWidth = presentWidth;
+        s_lastPresentedHeight = presentHeight;
+        s_lastLogicalWidth = logicalWidth;
+
+        // Opt-in frame timeline for bounded probes: one PNG every N seconds in
+        // the probe's working folder, so a screen change can be dated.
+        static const uint32_t frameEverySeconds = []() {
+            const char *value = std::getenv("PS2X_DIAGNOSTIC_FRAME_EVERY");
+            return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+        }();
+        if (diagnosticSeconds != 0u && frameEverySeconds != 0u)
+        {
+            static uint32_t nextFrameSecond = frameEverySeconds;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - diagnosticStart).count();
+            if (static_cast<uint64_t>(elapsed) >= nextFrameSecond)
+            {
+                char name[64];
+                std::snprintf(name, sizeof(name), "diagnostic-frame-%03us.png", nextFrameSecond);
+                const bool exported = ExportPresentedFrame(frameTex, presentWidth, presentHeight, logicalWidth, name);
+                std::cerr << "[probe:frame-timeline] second=" << nextFrameSecond
+                          << " exported=" << exported << '\n';
+                nextFrameSecond += frameEverySeconds;
+            }
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+        const float aspectWidth = static_cast<float>(std::max<uint32_t>(1u, logicalWidth));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
+        const float scale = std::min(screenWidth / aspectWidth, screenHeight / srcHeight);
+        const float dstWidth = aspectWidth * scale;
         const float dstHeight = srcHeight * scale;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{
@@ -2455,9 +2883,112 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    if (diagnosticSeconds != 0u)
+    {
+        // A guest thread that never reaches a stop check would block the join forever and
+        // the probe would learn nothing. Report where it is, then end the process.
+        const auto stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!gameThreadFinished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < stopDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!gameThreadFinished.load(std::memory_order_acquire))
+        {
+            for (int sample = 0; sample < 8; ++sample)
+            {
+                std::cerr << "[probe:hang] sample=" << sample << " pc=0x" << std::hex << m_debugPc.load()
+                          << " ra=0x" << m_debugRa.load() << " sp=0x" << m_debugSp.load()
+                          << std::dec << '\n';
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            for (const auto &thread : m_eeScheduler->snapshot().threads)
+                std::cerr << "[probe:hang-ee-thread] id=" << thread.id << " pc=0x" << std::hex << thread.pc
+                          << " ra=0x" << thread.ra << std::dec
+                          << " status=" << static_cast<unsigned>(thread.status)
+                          << " wait=" << static_cast<unsigned>(thread.waitReason) << '\n';
+            std::cerr << "[probe:hang] game thread did not stop; exiting" << std::endl;
+            std::_Exit(3);
+        }
+    }
     if (gameThread.joinable())
     {
         gameThread.join();
+    }
+
+    if (diagnosticSeconds != 0u)
+    {
+        // Capture only the game texture in the isolated probe's working folder.
+        // Never enabled for ordinary launches; this is evidence, not a boot flag.
+        if (std::getenv("PS2X_DIAGNOSTIC_FRAME"))
+        {
+            const bool exported = ExportPresentedFrame(frameTex, s_lastPresentedWidth, s_lastPresentedHeight,
+                                                       s_lastLogicalWidth, "diagnostic-frame.png");
+            std::cerr << "[probe:frame] exported=" << exported << '\n';
+        }
+        const auto iop = iopDebugSnapshot();
+        const auto ee = m_eeScheduler->snapshot();
+        {
+            const double totalSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - diagnosticStart).count();
+            const uint64_t vblanks = m_memory.gs().vsyncTick.load(std::memory_order_acquire) - meterStartVblanks;
+            std::fprintf(stderr, "[probe:speed-summary] seconds=%.1f vblanks=%llu realtime_pct=%.2f dispfb_changes=%llu "
+                                 "iop_realtime_pct=%.2f%c",
+                         totalSeconds, static_cast<unsigned long long>(vblanks),
+                         static_cast<double>(vblanks) / totalSeconds * (100.0 / 60.0),
+                         static_cast<unsigned long long>(meterFlips),
+                         static_cast<double>(iop.emulatorCycles) / (36864000.0 * totalSeconds) * 100.0, 10);
+        }
+        std::cerr << "[probe:host-guest-heap] base=0x" << std::hex << guestHeapBase()
+                  << " end=0x" << guestHeapEnd() << " limit=0x" << guestHeapLimit()
+                  << std::dec << '\n';
+        // Read-only, post-join evidence for isolated loading-stall probes.
+        // These are ordinary RDRAM reads, never device-register accesses.
+        if (std::getenv("PS2X_DIAGNOSTIC_FRAME"))
+        {
+            const auto* ram = m_memory.getRDRAM();
+            const auto dumpWords = [&](uint32_t begin, uint32_t end) {
+                for (uint32_t address = begin; address < end; address += 4u)
+                {
+                    uint32_t value = 0u;
+                    std::memcpy(&value, ram + address, sizeof(value));
+                    std::cerr << "[probe:ram] address=0x" << std::hex << address
+                              << " value=0x" << value << std::dec << '\n';
+                }
+            };
+            dumpWords(0x697D60u, 0x697D74u); // Game worker and IRQ counters.
+            dumpWords(0x72C620u, 0x72C634u); // Read queue state.
+            dumpWords(0x746E40u, 0x746EC0u); // Callback table and invocation counters.
+            dumpWords(0x74B280u, 0x74B500u); // All 32 read queue descriptors.
+        }
+        std::cerr << "[probe:summary] pc=0x" << std::hex << m_debugPc.load()
+                  << " ra=0x" << m_debugRa.load() << " sp=0x" << m_debugSp.load() << std::dec
+                  << " eeThreads=" << ee.threads.size()
+                  << " iopInstructions=" << iop.emulatorInstructions
+                  << " iopCycles=" << iop.emulatorCycles
+                  << " iopModules=" << iop.emulatorLoadedModules
+                  << " iopThreads=" << iop.emulatorThreads
+                  << " iopRpcServers=" << iop.emulatorRpcServers
+                  << " dma=" << m_memory.dmaStartCount()
+                  << " gif=" << m_memory.gifCopyCount()
+                  << " gsWrites=" << m_memory.gsWriteCount()
+                  << " vifWrites=" << m_memory.vifWriteCount() << std::endl;
+        for(const auto& thread:ee.threads)
+            std::cerr << "[probe:ee-thread] id=" << thread.id << " pc=0x" << std::hex << thread.pc
+                      << " ra=0x" << thread.ra << " entry=0x" << thread.entry << std::dec
+                      << " status=" << static_cast<unsigned>(thread.status)
+                      << " wait=" << static_cast<unsigned>(thread.waitReason) << " waitId=" << thread.waitId
+                      << " invocations=" << thread.invocationDepth << '\n';
+        // Game thread has joined: safe to walk live IOP state (never do this from the UI thread).
+        for (const auto &line : (m_iopSubsystem ? m_iopSubsystem->debugThreadReport() : std::vector<std::string>{}))
+            std::cerr << "[probe:" << line << '\n';
+        const auto& vif=m_memory.vif1_regs;
+        std::cerr << "[probe:vif1] stat=0x" << std::hex << vif.stat << " mark=0x" << vif.mark
+                  << " code=0x" << vif.code << " chcr=0x" << m_memory.readIORegister(0x10009000u)
+                  << " madr=0x" << m_memory.readIORegister(0x10009010u)
+                  << " qwc=0x" << m_memory.readIORegister(0x10009020u)
+                  << " tadr=0x" << m_memory.readIORegister(0x10009030u)
+                  << " dstat=0x" << m_memory.readIORegister(0x1000E010u) << std::dec << '\n';
+        for (const auto &diagnostic : iop.diagnostics)
+            std::cerr << "[probe:iop] " << diagnostic << std::endl;
     }
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)

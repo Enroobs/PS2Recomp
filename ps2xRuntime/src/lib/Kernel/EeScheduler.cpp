@@ -2,10 +2,13 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#include "Stubs/SIF.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
@@ -159,6 +162,17 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
+        ps2_stubs::pumpRawSifCommands(m_rdram, &m_runtime);
+        // VIF I-bit commands latch an INTC source even while its EE cause is
+        // masked. Acknowledge only on delivery; the retail ISR clears VIF.INT
+        // with FBRST.STC and performs its own game-state updates.
+        constexpr uint32_t vif1IntcBit=1u<<5u;
+        if((m_enabledIntcMask & vif1IntcBit) != 0u &&
+           (m_runtime.memory().readIORegister(0x1000F000u) & vif1IntcBit) != 0u)
+        {
+            m_runtime.memory().writeIORegister(0x1000F000u,vif1IntcBit);
+            dispatchIrq(false,5u);
+        }
         processPendingEvents();
         if (m_stopRequested.load(std::memory_order_acquire))
         {
@@ -268,18 +282,20 @@ void EeScheduler::run()
 
         if (!m_runtime.hasFunction(context.pc))
         {
+            m_runtime.reportMissingFunction(m_rdram,
+                                            &context,
+                                            context.pc,
+                                            context.pc,
+                                            PS2Runtime::GuestBranchKind::DirectJump,
+                                            running->invocations.empty()
+                                                ? "EE scheduler"
+                                                : "EE callback invocation");
             if (!running->invocations.empty())
             {
                 context.pc = 0u;
             }
             else
             {
-                m_runtime.reportMissingFunction(m_rdram,
-                                                &context,
-                                                context.pc,
-                                                context.pc,
-                                                PS2Runtime::GuestBranchKind::DirectJump,
-                                                "EE scheduler");
                 makeDormant(*running);
                 m_currentThreadId = 0;
             }
@@ -1207,6 +1223,12 @@ int EeScheduler::addIrqHandler(bool dmac,
                                   sp,
                                   true,
                                   append ? ++tail : --head});
+    if (std::getenv("PS2X_DIAGNOSTIC_SECONDS"))
+    {
+        std::cerr << "[probe:irq-register] dmac=" << dmac << " cause=" << cause
+                  << " handler=0x" << std::hex << handler << std::dec
+                  << " compiled=" << m_runtime.hasFunction(handler) << '\n';
+    }
     return id;
 }
 
@@ -1265,8 +1287,9 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
     for (const auto &[id, handler] : handlers)
     {
         (void)id;
-        if (handler.enabled && handler.cause == cause && handler.handler != 0u &&
-            m_runtime.hasFunction(handler.handler))
+        // Queue every registered active handler. An absent recompilation must
+        // follow the missing-function policy, not silently discard an IRQ.
+        if (handler.enabled && handler.cause == cause && handler.handler != 0u)
         {
             matching.push_back(handler);
         }
@@ -1867,6 +1890,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        m_runtime.memory().m_ioRegisters[0x1000F000u] |= 1u<<2u;
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
@@ -1906,6 +1930,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         completeExternalWait(event.id, event.value, KE_OK);
         break;
     case EeEventType::VBlankEnd:
+        m_runtime.memory().m_ioRegisters[0x1000F000u] |= 1u<<3u;
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:

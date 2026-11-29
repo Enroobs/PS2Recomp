@@ -4,6 +4,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_display_aspect.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -414,6 +416,36 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("GS display logical width follows DW in video clocks, not the framebuffer width", [](TestCase &t)
+        {
+            auto display = [](uint64_t dw, uint64_t magh, uint64_t dh) {
+                return (dw << 32) | (dh << 44) | (magh << 23);
+            };
+            // AE3: 512-wide framebuffer, MAGH=4, DW=2559 -> 512 pixels fill a full 640-wide scanline.
+            t.Equals(ps2DisplayLogicalWidth(display(2559u, 4u, 447u), 512u), 640u, "512 px with MAGH=4 shows as 640");
+            // 640-wide framebuffer with MAGH=3 is already 1:1.
+            t.Equals(ps2DisplayLogicalWidth(display(2559u, 3u, 447u), 640u), 640u, "640 px with MAGH=3 stays 640");
+            // Half-width mode (320 px, MAGH=7) is stretched to the full line too.
+            t.Equals(ps2DisplayLogicalWidth(display(2559u, 7u, 447u), 320u), 640u, "320 px with MAGH=7 shows as 640");
+            // Unset or nonsensical registers keep the presented width.
+            t.Equals(ps2DisplayLogicalWidth(0u, 512u), 512u, "DISPLAY=0 keeps the presented width");
+            t.Equals(ps2DisplayLogicalWidth(display(2559u, 4u, 447u), 0u), 0u, "no picture stays zero");
+            // Overscan picture clamped by the presenter to 640: the per-pixel stretch (MAGH+1)/4 = 1 keeps it 640.
+            t.Equals(ps2DisplayLogicalWidth(display(2815u, 3u, 447u), 640u), 640u, "a clamped 704-px overscan line is not over-stretched");
+            // 480p / VESA (DW=1279, 2 VCK per pixel): unknown ratio here, so no stretch (was 320 = half width).
+            t.Equals(ps2DisplayLogicalWidth(display(1279u, 1u, 479u), 640u), 640u, "a 480p line is left 1:1");
+            // 1080i (DW=1919, MAGH=0): no stretch.
+            t.Equals(ps2DisplayLogicalWidth(display(1919u, 0u, 1079u), 640u), 640u, "a 1080i line is left 1:1");
+            // MAGH=0 on an NTSC line would be a 4x shrink; rejected by the 0.5x guard.
+            t.Equals(ps2DisplayLogicalWidth(display(2559u, 0u, 447u), 640u), 640u, "a shrink below 0.5x is rejected");
+
+            const uint64_t d1 = display(2559u, 4u, 447u);
+            const uint64_t d2 = display(2559u, 3u, 447u);
+            t.Equals(ps2ActiveDisplayRegister(0x1u, d1, 0u, d2), d1, "EN1 with circuit 1 configured uses DISPLAY1");
+            t.Equals(ps2ActiveDisplayRegister(0x2u, d1, 0u, d2), d2, "only EN2 uses DISPLAY2");
+            t.Equals(ps2ActiveDisplayRegister(0x3u, 0u, 0u, d2), d2, "EN1 without circuit 1 setup falls back to DISPLAY2");
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;
@@ -1085,6 +1117,125 @@ void register_ps2_gs_tests()
                 }
             }
         });
+
+        for (bool vertical : {false, true})
+        {
+            tc.Run(vertical ? "FST sprites preserve fractional V endpoints with nearest sampling"
+                            : "FST sprites preserve fractional U endpoints with nearest sampling", [vertical](TestCase &t)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                GS gs;
+                gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+                constexpr uint32_t kTexTbp = 64u;
+                constexpr uint32_t kFrameBase = 150u;
+                constexpr uint32_t kGuard = 0x80402010u;
+                constexpr uint32_t kDrawX = 2u, kDrawY = 2u;
+                constexpr uint16_t kOtherUv = 2u * 16u;
+                const auto sourceColor = [](uint32_t x, uint32_t y) -> uint32_t
+                {
+                    return 0x80000000u | ((x + 1u) * 17u) |
+                           (((y + 1u) * 19u) << 8u) | (((x + y + 1u) * 11u) << 16u);
+                };
+                for (uint32_t y = 0u; y < 8u; ++y)
+                    for (uint32_t x = 0u; x < 8u; ++x)
+                        writeReferencePSMCT32Pixel(vram, kTexTbp, 1u, x, y, sourceColor(x, y));
+
+                constexpr uint64_t kTex0 = kTexTbp | (1ull << 14) |
+                    (static_cast<uint64_t>(GS_PSM_CT32) << 20) | (3ull << 26) | (3ull << 30) |
+                    (1ull << 34) | (1ull << 35); // TCC=RGBA, TFX=DECAL.
+                for (uint32_t context = 0u; context < 2u; ++context)
+                {
+                    gs.writeRegister(context ? GS_REG_FRAME_2 : GS_REG_FRAME_1, (kFrameBase + context) | (1ull << 16));
+                    gs.writeRegister(context ? GS_REG_ZBUF_2 : GS_REG_ZBUF_1, 1ull << 32);
+                    gs.writeRegister(context ? GS_REG_SCISSOR_2 : GS_REG_SCISSOR_1, (7ull << 16) | (7ull << 48));
+                    gs.writeRegister(context ? GS_REG_XYOFFSET_2 : GS_REG_XYOFFSET_1, 0ull);
+                    gs.writeRegister(context ? GS_REG_TEST_2 : GS_REG_TEST_1, 0x30000ull);
+                    gs.writeRegister(context ? GS_REG_TEX0_2 : GS_REG_TEX0_1, kTex0);
+                    gs.writeRegister(context ? GS_REG_TEX1_2 : GS_REG_TEX1_1, 0ull); // Nearest only.
+                    gs.writeRegister(context ? GS_REG_CLAMP_2 : GS_REG_CLAMP_1, 5ull);
+                }
+
+                struct SampleCase
+                {
+                    uint16_t first, last;
+                    uint32_t span;
+                    uint32_t texels[4];
+                };
+                // Hand-authored nearest texels at pixel centers; endpoints are in 1/16 texels.
+                constexpr SampleCase kCases[] = {
+                    {8u, 24u, 1u, {1u}},
+                    {4u, 28u, 1u, {1u}},
+                    {12u, 20u, 1u, {1u}},
+                    {24u, 40u, 1u, {2u}},
+                    {68u, 92u, 1u, {5u}},
+                    {8u, 56u, 4u, {0u, 1u, 2u, 3u}},
+                    {0u, 16u, 1u, {0u}}, // Integer endpoints and within-texel controls.
+                    {16u, 32u, 1u, {1u}},
+                    {2u, 14u, 1u, {0u}},
+                    {0u, 64u, 4u, {0u, 1u, 2u, 3u}},
+                };
+                for (uint32_t context = 0u; context < 2u; ++context)
+                {
+                    for (bool flipped : {false, true})
+                    {
+                        for (const auto &sample : kCases)
+                        {
+                            // Guard the entire small target region in both contexts, including exclusive edges.
+                            for (uint32_t frameContext = 0u; frameContext < 2u; ++frameContext)
+                                for (uint32_t y = 0u; y < 8u; ++y)
+                                    for (uint32_t x = 0u; x < 8u; ++x)
+                                        writeReferenceFramePSMCT32Pixel(vram, kFrameBase + frameContext, 1u, x, y, kGuard);
+
+                            const uint16_t first = flipped ? sample.last : sample.first;
+                            const uint16_t last = flipped ? sample.first : sample.last;
+                            const uint32_t width = vertical ? 1u : sample.span;
+                            const uint32_t height = vertical ? sample.span : 1u;
+                            const auto uv = [vertical](uint16_t varying) -> uint64_t
+                            {
+                                return vertical ? (static_cast<uint64_t>(varying) << 16) | kOtherUv
+                                                : (static_cast<uint64_t>(kOtherUv) << 16) | varying;
+                            };
+                            gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_SPRITE) |
+                                (1ull << 4) | (1ull << 8) | (static_cast<uint64_t>(context) << 9));
+                            gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull);
+                            gs.writeRegister(GS_REG_UV, uv(first));
+                            gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>(kDrawY * 16u) << 16) | (kDrawX * 16u));
+                            gs.writeRegister(GS_REG_UV, uv(last));
+                            gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>((kDrawY + height) * 16u) << 16) |
+                                ((kDrawX + width) * 16u));
+
+                            const std::string label = std::string(vertical ? "V" : "U") + " context=" + std::to_string(context) +
+                                " endpoints=" + std::to_string(first) + "," + std::to_string(last) + " span=" + std::to_string(sample.span);
+                            bool guardsIntact = true;
+                            for (uint32_t frameContext = 0u; frameContext < 2u; ++frameContext)
+                            {
+                                for (uint32_t y = 0u; y < 8u; ++y)
+                                {
+                                    for (uint32_t x = 0u; x < 8u; ++x)
+                                    {
+                                        const uint32_t pixel = readReferenceFramePSMCT32Pixel(vram, kFrameBase + frameContext, 1u, x, y);
+                                        if (frameContext == context && x >= kDrawX && x < kDrawX + width &&
+                                            y >= kDrawY && y < kDrawY + height)
+                                        {
+                                            const uint32_t index = vertical ? y - kDrawY : x - kDrawX;
+                                            const uint32_t texel = sample.texels[flipped ? sample.span - 1u - index : index];
+                                            t.Equals(pixel, sourceColor(vertical ? 2u : texel, vertical ? texel : 2u),
+                                                label + " nearest texel " + std::to_string(index));
+                                        }
+                                        else
+                                        {
+                                            guardsIntact = guardsIntact && pixel == kGuard;
+                                        }
+                                    }
+                                }
+                            }
+                            t.IsTrue(guardsIntact, label + " must preserve surrounding pixels and the inactive context framebuffer");
+                        }
+                    }
+                }
+            });
+        }
 
         tc.Run("fullscreen display copy tracks the preferred presentation source frame", [](TestCase &t)
         {

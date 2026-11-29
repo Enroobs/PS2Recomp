@@ -668,8 +668,14 @@ namespace ps2x::iop::detail
             std::vector<uint8_t> bytes(byteCount, 0u);
 
             bool read = false;
+            const auto sharedRead=host.readDiscSectors(lsn,sectors,bytes.data(),byteCount);
+            if (sharedRead.has_value())
+            {
+                if (!*sharedRead) {lastError=kCdvdErrorRead;return false;}
+                read=true;
+            }
             const std::string imagePath = host.hostPath(HostPathKind::CdImage);
-            if (!imagePath.empty())
+            if (!sharedRead.has_value() && !imagePath.empty())
             {
                 if (imageHandle == 0u)
                     imageHandle = host.openHostFile(imagePath);
@@ -685,7 +691,7 @@ namespace ps2x::iop::detail
                 }
             }
 
-            if (!read && buildVirtualIso())
+            if (!sharedRead.has_value() && !read && buildVirtualIso())
             {
                 read = true;
                 for (uint32_t sector = 0u; sector < sectors; ++sector)

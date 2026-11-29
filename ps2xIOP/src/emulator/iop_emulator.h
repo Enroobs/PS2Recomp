@@ -26,10 +26,14 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
         void runEeCycles(uint64_t eeCycles) noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+        [[nodiscard]] RpcResult handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source);
         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
+        [[nodiscard]] bool receiveSifCommand(const void *packet, size_t size);
 
         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] uint32_t allocateMemoryHigh(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] ModuleLoadResult loadModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] bool freeMemory(uint32_t address);
         [[nodiscard]] bool readMemory(uint32_t address, void *destination, size_t size) const;
         [[nodiscard]] bool writeMemory(uint32_t address, const void *source, size_t size);
@@ -40,6 +44,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint64_t instructions() const noexcept;
         [[nodiscard]] uint32_t loadedModuleCount() const noexcept;
         [[nodiscard]] uint32_t threadCount() const noexcept;
+        // Diagnostics: one line per IOP thread (id, entry, pc, ra, sp, state, priority, wait, instructions run).
+        [[nodiscard]] std::vector<std::string> threadReport() const;
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
 
     private:

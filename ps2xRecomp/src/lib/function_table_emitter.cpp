@@ -105,6 +105,22 @@ namespace ps2recomp
             addEntry(address, name);
         }
 
+        // Preserve the AE3 exact-entry priority fix: an overlapping owner's
+        // resume label must not replace a separately emitted syscall or stub.
+        // addEntry is first-wins, so register every exact entry first.
+        for (const auto &[address, name] : stubFunctions)
+        {
+            addEntry(address, name);
+        }
+        for (const auto &[address, name] : systemCallFunctions)
+        {
+            addEntry(address, name);
+        }
+        for (const auto &[address, name] : libraryFunctions)
+        {
+            addEntry(address, name);
+        }
+
         for (const auto &[ownerStart, targets] : cg.m_resumeEntryTargetsByOwner)
         {
             const std::string ownerName = cg.getFunctionName(ownerStart);
@@ -117,19 +133,6 @@ namespace ps2recomp
             {
                 addEntry(target, ownerName);
             }
-        }
-
-        for (const auto &[address, name] : stubFunctions)
-        {
-            addEntry(address, name);
-        }
-        for (const auto &[address, name] : systemCallFunctions)
-        {
-            addEntry(address, name);
-        }
-        for (const auto &[address, name] : libraryFunctions)
-        {
-            addEntry(address, name);
         }
 
         std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b)

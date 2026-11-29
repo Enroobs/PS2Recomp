@@ -1,6 +1,9 @@
 #include "MiniTest.h"
 #include <cstdlib>
 #include <iostream>
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+#endif
 
 void register_code_generator_tests();
 void register_r5900_decoder_tests();
@@ -13,6 +16,9 @@ void register_ps2_memory_tests();
 void register_ps2_vu1_tests();
 void register_ps2_vu_tests();
 void register_ps2_gs_tests();
+void register_ps2_iop_spu2_tests();
+void register_ps2_iop_rpc_loopstack_tests();
+void register_ps2_iop_alloc_sif_tests();
 void register_ps2_iop_tests();
 void register_ps2_sif_rpc_tests();
 void register_ps2_sif_dma_tests();
@@ -23,6 +29,13 @@ void reset_ps2_test_function_table();
 
 int main()
 {
+#if defined(_MSC_VER) && defined(_DEBUG)
+    // An assertion is a failed test, not an unattended desktop dialog.
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     MiniTest::BeforeEach(reset_ps2_test_function_table);
 
     register_code_generator_tests();
@@ -36,6 +49,9 @@ int main()
     register_ps2_vu1_tests();
     register_ps2_vu_tests();
     register_ps2_gs_tests();
+    register_ps2_iop_spu2_tests();
+    register_ps2_iop_rpc_loopstack_tests();
+    register_ps2_iop_alloc_sif_tests();
     register_ps2_iop_tests();
     register_ps2_sif_rpc_tests();
     register_ps2_sif_dma_tests();

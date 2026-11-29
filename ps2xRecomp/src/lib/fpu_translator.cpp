@@ -58,7 +58,8 @@ namespace ps2recomp
                                    "ctx->f[{}] = FPU_DIV_S(ctx->f[{}], ctx->f[{}]); }}",
                                    ft, fd, fs, ft);
             case COP1_S_SQRT:
-                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, fs);
+                // EE SQRT.S is "sqrt.s fd, ft": the operand is in the ft field (fs is always 0).
+                return fmt::format("ctx->f[{}] = FPU_SQRT_S(ctx->f[{}]);", fd, ft);
             case COP1_S_ABS:
                 return fmt::format("ctx->f[{}] = FPU_ABS_S(ctx->f[{}]);", fd, fs);
             case COP1_S_MOV:
@@ -74,7 +75,9 @@ namespace ps2recomp
             case COP1_S_FLOOR_W:
                 return fmt::format("{{ int32_t tmp = FPU_FLOOR_W_S(ctx->f[{}]); std::memcpy(&ctx->f[{}], &tmp, sizeof(tmp)); }}", fs, fd);
             case COP1_S_CVT_W:
-                return fmt::format("{{ int32_t tmp = FPU_CVT_W_S(ctx->f[{}]); std::memcpy(&ctx->f[{}], &tmp, sizeof(tmp)); }}", fs, fd);
+                // EE CVT.W.S truncates toward zero and saturates by sign.
+                // Check the raw magnitude first so no host NaN/overflow cast occurs.
+                return fmt::format("{{ uint32_t inputBits; std::memcpy(&inputBits, &ctx->f[{}], sizeof(inputBits)); uint32_t resultBits; if ((inputBits & 0x7FFFFFFFu) >= 0x4F000000u) {{ resultBits = (inputBits & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu; }} else {{ int32_t truncated = static_cast<int32_t>(ctx->f[{}]); std::memcpy(&resultBits, &truncated, sizeof(resultBits)); }} std::memcpy(&ctx->f[{}], &resultBits, sizeof(resultBits)); }}", fs, fs, fd);
             case COP1_S_RSQRT:
                 // RSQRT.S fd, fs, ft computes fs / sqrt(ft), not 1 / sqrt(fs).
                 return fmt::format("ctx->f[{}] = FPU_RSQRT_S(ctx->f[{}], ctx->f[{}]);", fd, fs, ft);

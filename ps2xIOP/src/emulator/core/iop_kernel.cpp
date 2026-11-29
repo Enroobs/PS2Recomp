@@ -9,6 +9,58 @@ namespace ps2x::iop::detail
 {
     namespace
     {
+        // Result of the last beginNextReady() that found no Ready thread: the earliest wakeCycle among the Delay
+        // threads it left (UINT64_MAX if none), which is exactly what nextWakeCycle() would compute right after it.
+        // Consumed once by nextWakeCycle(); every beginNextReady() call overwrites it. Per thread and per kernel.
+        struct IdleScan
+        {
+            const void *owner = nullptr;
+            uint64_t minDelayWake = 0;
+            bool valid = false;
+        };
+        thread_local IdleScan t_idleScan;
+
+        // Per-kernel change counter plus the last "nothing runnable" result of beginNextReady(). Every public
+        // IopKernel method that can change kernel state bumps `generation` on entry (noteKernelChange); thread fields
+        // are private and only read from outside. A beginNextReady() that found no Ready thread and no due Delay
+        // thread stays valid while the generation is unchanged and currentCycle < idleMinDelayWake: no thread can
+        // have become Ready, so the walk would return nullptr with the same minimum.
+        struct KernelChangeTracker
+        {
+            const void *owner = nullptr;
+            uint64_t generation = 0;
+            uint64_t idleGeneration = 0;
+            uint64_t idleMinDelayWake = 0;
+            bool idleValid = false;
+        };
+        KernelChangeTracker g_kernelChanges[4];
+
+        KernelChangeTracker *kernelChanges(const void *owner) noexcept
+        {
+            for (KernelChangeTracker &tracker : g_kernelChanges)
+                if (tracker.owner == owner)
+                    return &tracker;
+            for (KernelChangeTracker &tracker : g_kernelChanges)
+                if (tracker.owner == nullptr)
+                {
+                    tracker.owner = owner;
+                    return &tracker;
+                }
+            return nullptr; // more kernels than slots: never use the idle result
+        }
+
+        void noteKernelChange(const void *owner) noexcept
+        {
+            if (KernelChangeTracker *tracker = kernelChanges(owner))
+            {
+                ++tracker->generation;
+                tracker->idleValid = false;
+            }
+        }
+    }
+
+    namespace
+    {
         uint32_t alignUp(uint32_t value, uint32_t alignment)
         {
             if (alignment <= 1u)
@@ -21,10 +73,12 @@ namespace ps2x::iop::detail
     IopKernel::IopKernel(IopMemory &memory) noexcept
         : m_memory(memory)
     {
+        noteKernelChange(this);
     }
 
     void IopKernel::reset()
     {
+        noteKernelChange(this);
         m_threads.clear();
         m_semaphores.clear();
         m_eventFlags.clear();
@@ -36,6 +90,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
     {
+        noteKernelChange(this);
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -74,6 +129,18 @@ namespace ps2x::iop::detail
                 setV0(-1);
                 return true;
             }
+            // Real thbase refuses to delete the caller (KE_ILLEGAL_THID) or a thread that is not dormant
+            // (KE_NOT_DORMANT). Freeing a live thread's stack would let the heap hand it out again.
+            if (&it->second == m_currentThread)
+            {
+                setV0(-406);
+                return true;
+            }
+            if (it->second.state != IopThreadState::Dormant)
+            {
+                setV0(-414);
+                return true;
+            }
             if (it->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(it->second.stackBase);
             m_threads.erase(it);
@@ -92,6 +159,7 @@ namespace ps2x::iop::detail
             }
             IopThread &thread = it->second;
             thread.cpu = {};
+            thread.exitedExplicitly = false;
             thread.cpu.pc = thread.entry;
             thread.cpu.gpr[4] = cpu.gpr[5];
             thread.cpu.gpr[5] = ordinal == 7 ? cpu.gpr[6] : 0u;
@@ -106,6 +174,7 @@ namespace ps2x::iop::detail
         case 9: // ExitDeleteThread
             if (m_currentThread != nullptr)
             {
+                m_currentThread->exitedExplicitly = true;
                 m_currentThread->state = ordinal == 9 ? IopThreadState::Dead : IopThreadState::Dormant;
                 cpu.stopped = true;
                 cpu.yielded = true;
@@ -352,6 +421,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu)
     {
+        noteKernelChange(this);
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -504,6 +574,7 @@ namespace ps2x::iop::detail
 
     int IopKernel::createInternalEventFlag(uint32_t attr, uint32_t option, uint32_t bits)
     {
+        noteKernelChange(this);
         EventFlag event;
         event.id = static_cast<int>(m_nextEventFlagId++);
         event.attr = attr;
@@ -516,6 +587,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::setInternalEventFlag(int id, uint32_t bits)
     {
+        noteKernelChange(this);
         const auto event = m_eventFlags.find(id);
         if (event == m_eventFlags.end())
             return false;
@@ -526,6 +598,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchEventImport(uint16_t ordinal, IopCpuState &cpu)
     {
+        noteKernelChange(this);
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -654,14 +727,127 @@ namespace ps2x::iop::detail
 
     void IopKernel::sleepCurrent(IopCpuState &cpu)
     {
+        noteKernelChange(this);
         if (m_currentThread == nullptr)
             return;
         m_currentThread->state = IopThreadState::Sleep;
         cpu.yielded = true;
     }
 
+    int IopKernel::createModuleStartThread(uint32_t entry, uint32_t gp,
+        uint32_t argc, uint32_t argv)
+    {
+        noteKernelChange(this);
+        constexpr uint32_t stackSize = 0x4000u;
+        if (!m_memory.ownsRamRange(entry, 8u))
+            return 0;
+        IopThread thread;
+        // Temporary loader stacks come from the top of the heap, away from
+        // module/RPC allocations made bottom-up (first fit).
+        thread.stackBase = m_memory.allocateHigh(stackSize + kStackGuardBytes, 16u);
+        if (thread.stackBase == 0u)
+            return 0;
+        thread.id = static_cast<int>(m_nextThreadId++);
+        thread.entry = entry;
+        thread.stackSize = stackSize;
+        thread.priority = thread.initialPriority = 0x18u;
+        thread.state = IopThreadState::Ready;
+        thread.cpu.pc = entry;
+        thread.cpu.gpr[4] = argc;
+        thread.cpu.gpr[5] = argv;
+        thread.cpu.gpr[28] = gp;
+        thread.cpu.gpr[29] = alignUp(thread.stackBase + stackSize, 16u) - 32u;
+        thread.cpu.gpr[31] = kThreadReturnSentinel;
+        const int id = thread.id;
+        m_threads.emplace(id, std::move(thread));
+        return id;
+    }
+
+    int IopKernel::createRpcCallThread(uint32_t entry, uint32_t gp,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t borrowedStackTop)
+    {
+        noteKernelChange(this);
+        int id = 0;
+        if (borrowedStackTop != 0u)
+        {
+            if (!m_memory.ownsRamRange(entry, 8u))
+                return 0;
+            IopThread thread;
+            thread.stackBase = 0u; // borrowed: release/cleanup must not free it
+            thread.stackSize = 0u;
+            thread.id = static_cast<int>(m_nextThreadId++);
+            thread.entry = entry;
+            thread.priority = thread.initialPriority = 0x18u;
+            thread.state = IopThreadState::Ready;
+            thread.cpu.pc = entry;
+            thread.cpu.gpr[4] = a0;
+            thread.cpu.gpr[5] = a1;
+            thread.cpu.gpr[28] = gp;
+            thread.cpu.gpr[29] = (borrowedStackTop & ~15u) - 32u;
+            thread.cpu.gpr[31] = kThreadReturnSentinel;
+            id = thread.id;
+            m_threads.emplace(id, std::move(thread));
+        }
+        else
+        {
+            id = createModuleStartThread(entry, gp, a0, a1);
+        }
+        const auto it = m_threads.find(id);
+        if (it == m_threads.end()) return 0;
+        it->second.cpu.gpr[6] = a2;
+        it->second.cpu.gpr[7] = a3;
+        it->second.priority = it->second.initialPriority = 0x28u;
+        return id;
+    }
+
+    const IopThread *IopKernel::findThread(int id) const noexcept
+    {
+        const auto it = m_threads.find(id);
+        return it == m_threads.end() ? nullptr : &it->second;
+    }
+
+    int IopKernel::currentThreadId() const noexcept
+    {
+        return m_currentThread ? m_currentThread->id : 0;
+    }
+
+    void IopKernel::restoreCurrentThread(int id) noexcept
+    {
+        noteKernelChange(this);
+        const auto it = m_threads.find(id);
+        m_currentThread = it == m_threads.end() ? nullptr : &it->second;
+    }
+
+    void IopKernel::releaseModuleStartThread(int id)
+    {
+        noteKernelChange(this);
+        const auto it = m_threads.find(id);
+        if (it == m_threads.end())
+            return;
+        if (m_currentThread == &it->second)
+            m_currentThread = nullptr;
+        if (it->second.stackBase != 0u)
+            (void)m_memory.freeAllocation(it->second.stackBase);
+        m_threads.erase(it);
+    }
+
+    void IopKernel::suspendModuleStartThread(int id) noexcept
+    {
+        noteKernelChange(this);
+        const auto it = m_threads.find(id);
+        if (it == m_threads.end())
+            return;
+        // Failed startup can leave workers referencing argv or this stack.
+        // Quarantine storage until reset; never resume the failed initializer.
+        it->second.state = IopThreadState::Suspended;
+        it->second.cpu.yielded = true;
+        if (m_currentThread == &it->second)
+            m_currentThread = nullptr;
+    }
+
     void IopKernel::delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu)
     {
+        noteKernelChange(this);
         if (m_currentThread == nullptr)
             return;
         m_currentThread->wakeCycle = wakeCycle;
@@ -671,15 +857,26 @@ namespace ps2x::iop::detail
 
     IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
     {
-        for (auto &[id, thread] : m_threads)
+        KernelChangeTracker *changes = kernelChanges(this);
+        if (changes && changes->idleValid && changes->idleGeneration == changes->generation &&
+            currentCycle < changes->idleMinDelayWake)
         {
-            if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
-                thread.state = IopThreadState::Ready;
+            t_idleScan = {this, changes->idleMinDelayWake, true};
+            return nullptr;
         }
-
+        // One pass: wake due Delay threads, then consider every Ready thread. Same final states and the same pick as
+        // waking all first and selecting afterwards, since the minimum (priority, id) of the Ready set is unique.
         IopThread *next = nullptr;
+        uint64_t minDelayWake = UINT64_MAX;
         for (auto &[id, thread] : m_threads)
         {
+            if (thread.state == IopThreadState::Delay)
+            {
+                if (thread.wakeCycle <= currentCycle)
+                    thread.state = IopThreadState::Ready;
+                else
+                    minDelayWake = std::min(minDelayWake, thread.wakeCycle);
+            }
             if (thread.state != IopThreadState::Ready)
                 continue;
             if (next == nullptr || thread.priority < next->priority ||
@@ -687,7 +884,23 @@ namespace ps2x::iop::detail
                 next = &thread;
         }
         if (next == nullptr)
+        {
+            // No Ready thread means no Delay thread was due, so this walk changed nothing.
+            t_idleScan = {this, minDelayWake, true};
+            if (changes)
+            {
+                changes->idleValid = true;
+                changes->idleGeneration = changes->generation;
+                changes->idleMinDelayWake = minDelayWake;
+            }
             return nullptr;
+        }
+        t_idleScan.valid = false;
+        if (changes) // threads were woken and one is about to run
+        {
+            ++changes->generation;
+            changes->idleValid = false;
+        }
 
         m_currentThread = next;
         next->state = IopThreadState::Running;
@@ -698,6 +911,13 @@ namespace ps2x::iop::detail
 
     uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
     {
+        // The emulator loop calls this immediately after beginNextReady() returned nullptr, with no thread change in
+        // between; reuse that scan's minimum (same set of Delay threads, same min).
+        if (t_idleScan.valid && t_idleScan.owner == this)
+        {
+            t_idleScan.valid = false;
+            return std::min(fallback, t_idleScan.minDelayWake);
+        }
         uint64_t nextWake = fallback;
         for (const auto &[id, thread] : m_threads)
         {
@@ -709,6 +929,7 @@ namespace ps2x::iop::detail
 
     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
     {
+        noteKernelChange(this);
         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
             thread.state = IopThreadState::Dormant;
         else if (thread.state == IopThreadState::Running)
@@ -719,6 +940,7 @@ namespace ps2x::iop::detail
 
     void IopKernel::cleanupDeadThreads()
     {
+        noteKernelChange(this);
         for (auto thread = m_threads.begin(); thread != m_threads.end();)
         {
             if (thread->second.state != IopThreadState::Dead)
@@ -728,12 +950,15 @@ namespace ps2x::iop::detail
             }
             if (thread->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(thread->second.stackBase);
+            if (m_currentThread == &thread->second)
+                m_currentThread = nullptr;
             thread = m_threads.erase(thread);
         }
     }
 
     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
     {
+        noteKernelChange(this);
         for (auto &[id, thread] : m_threads)
         {
             const uint32_t pc = IopMemory::physicalAddress(thread.cpu.pc);

@@ -23,3 +23,16 @@ android/app/.cxx/
 android/local.properties
 android/.gradle/ 
 .idea/
+
+# Ape Escape 3: everything below is derived from the game and must never be committed.
+ps2xRuntime/src/recovered-*/
+ps2xRuntime/include/ae3_*.inc
+ps2xRuntime/include/ae3_gap_declarations.h
+ps2xTest/include/ae3_*.inc
+ps2xTest/src/ae3_*.inc
+ps2xTest/ae3_deflate_sources.cmake
+SCUS_975.01
+*.iso
+*.irx
+mc0/
+mc1/

@@ -1,4 +1,6 @@
 #include "iop_memory.h"
+#include "../devices/iop_sio2.h"
+#include "../devices/iop_spu2.h"
 
 #include <algorithm>
 #include <cstring>
@@ -51,6 +53,8 @@ namespace ps2x::iop::detail
             return m_ram[phys];
         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
             return m_scratch[phys - ScratchBase];
+        if (m_spu2 && IopSpu2::owns(phys))
+            return static_cast<uint8_t>(m_spu2->read16(phys & ~1u) >> ((phys & 1u) * 8u));
         const uint32_t value = readHardware32(phys & ~3u);
         return static_cast<uint8_t>(value >> ((phys & 3u) * 8u));
     }
@@ -64,6 +68,9 @@ namespace ps2x::iop::detail
             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
             return value;
         }
+        // SPU2 registers are 16 bits wide; reading NAX/ENDX advances the voices once, not per byte.
+        if (m_spu2 && (phys & 1u) == 0u && IopSpu2::owns(phys))
+            return m_spu2->read16(phys);
         return static_cast<uint16_t>(read8(address) | (static_cast<uint16_t>(read8(address + 1u)) << 8u));
     }
 
@@ -82,6 +89,8 @@ namespace ps2x::iop::detail
             std::memcpy(&value, m_scratch.data() + (phys - ScratchBase), sizeof(value));
             return value;
         }
+        if (m_spu2 && (phys & 3u) == 0u && IopSpu2::owns(phys))
+            return static_cast<uint32_t>(m_spu2->read16(phys)) | (static_cast<uint32_t>(m_spu2->read16(phys + 2u)) << 16u);
         if ((phys & 3u) == 0u && isHardwareAddress(phys))
             return readHardware32(phys);
 
@@ -105,6 +114,14 @@ namespace ps2x::iop::detail
             m_scratch[phys - ScratchBase] = value;
             return;
         }
+        if (m_spu2 && IopSpu2::owns(phys))
+        {
+            const uint32_t aligned16 = phys & ~1u;
+            const uint32_t shift16 = (phys & 1u) * 8u;
+            const uint16_t current16 = m_spu2->read16(aligned16);
+            m_spu2->write16(aligned16, static_cast<uint16_t>((current16 & ~(0xFFu << shift16)) | (static_cast<uint32_t>(value) << shift16)));
+            return;
+        }
         const uint32_t aligned = phys & ~3u;
         uint32_t current = readHardware32(aligned);
         const uint32_t shift = (phys & 3u) * 8u;
@@ -119,6 +136,12 @@ namespace ps2x::iop::detail
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
             markOwned(phys, sizeof(value));
+            return;
+        }
+        // One 16-bit SPU2 register write (KON, KOFF, NAX, ...) must stay one write, not two byte writes.
+        if (m_spu2 && (phys & 1u) == 0u && IopSpu2::owns(phys))
+        {
+            m_spu2->write16(phys, value);
             return;
         }
         write8(address, static_cast<uint8_t>(value));
@@ -137,6 +160,12 @@ namespace ps2x::iop::detail
         if ((phys & 3u) == 0u && phys >= ScratchBase && phys + 3u < ScratchBase + ScratchSize)
         {
             std::memcpy(m_scratch.data() + (phys - ScratchBase), &value, sizeof(value));
+            return;
+        }
+        if (m_spu2 && (phys & 3u) == 0u && IopSpu2::owns(phys))
+        {
+            m_spu2->write16(phys, static_cast<uint16_t>(value));
+            m_spu2->write16(phys + 2u, static_cast<uint16_t>(value >> 16u));
             return;
         }
         if ((phys & 3u) == 0u)
@@ -213,6 +242,8 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::readHardware32(uint32_t address) const
     {
+        if (m_sio2 && IopSio2::owns(address))
+            return m_sio2->read32(address);
         const auto value = m_hardware.find(address);
         if (value != m_hardware.end())
             return value->second;
@@ -231,6 +262,13 @@ namespace ps2x::iop::detail
 
     void IopMemory::writeHardware32(uint32_t address, uint32_t value)
     {
+        if (m_sio2 && IopSio2::owns(address))
+        {
+            m_sio2->write32(address, value);
+            if (const auto completion = m_sio2->takeCompletion())
+                m_dmaStart = DmaStart{IopSio2::kIrq, completion->delayCycles};
+            return;
+        }
         switch (address)
         {
         case 0x1F801070u:
@@ -253,15 +291,6 @@ namespace ps2x::iop::detail
         const bool secondCore = address == kDmaSpu1Chcr;
         m_hardware[address] = value & ~kDmaStart;
 
-        const uint32_t statusAddress = 0x1F900344u + (secondCore ? 0x400u : 0u);
-        const uint32_t alignedStatus = statusAddress & ~3u;
-        const uint32_t shift = (statusAddress & 2u) * 8u;
-        uint32_t status = 0u;
-        if (const auto current = m_hardware.find(alignedStatus); current != m_hardware.end())
-            status = current->second;
-        status |= 0x80u << shift;
-        m_hardware[alignedStatus] = status;
-
         const uint32_t blockControlAddress = address - sizeof(uint32_t);
         uint32_t blockControl = 0u;
         if (const auto current = m_hardware.find(blockControlAddress); current != m_hardware.end())
@@ -269,6 +298,32 @@ namespace ps2x::iop::detail
         const uint32_t wordsPerBlock = std::max<uint32_t>(blockControl & 0xFFFFu, 1u);
         const uint32_t blockCount = std::max<uint32_t>(blockControl >> 16u, 1u);
         const uint64_t transferWords = static_cast<uint64_t>(wordsPerBlock) * blockCount;
+
+        if (m_spu2)
+        {
+            // CHCR bit 0 set = from IOP RAM to the SPU2: copy the data into sound RAM at the core's TSA.
+            if ((value & 1u) != 0u)
+            {
+                uint32_t madr = 0u;
+                if (const auto current = m_hardware.find(address - 2u * sizeof(uint32_t)); current != m_hardware.end())
+                    madr = physicalAddress(current->second) & (RamSize - 1u);
+                const uint64_t wanted = transferWords * sizeof(uint32_t);
+                const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(wanted, RamSize - madr));
+                m_spu2->dmaWrite(secondCore ? 1u : 0u, m_ram.data() + madr, bytes);
+            }
+            m_spu2->setStatusBits(secondCore ? 1u : 0u, 0x80u);
+        }
+        else
+        {
+            const uint32_t statusAddress = 0x1F900344u + (secondCore ? 0x400u : 0u);
+            const uint32_t alignedStatus = statusAddress & ~3u;
+            const uint32_t shift = (statusAddress & 2u) * 8u;
+            uint32_t status = 0u;
+            if (const auto current = m_hardware.find(alignedStatus); current != m_hardware.end())
+                status = current->second;
+            status |= 0x80u << shift;
+            m_hardware[alignedStatus] = status;
+        }
         m_dmaStart = DmaStart{
             secondCore ? kDmaSpu1Irq : kDmaSpu0Irq,
             std::max<uint64_t>(transferWords * 2u, 64u),
@@ -284,12 +339,15 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::allocate(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed)
     {
+        // Reject before rounding: sizes near 2^32 would wrap to 0 and alias a live block.
+        if (size > HeapLimit - HeapBase)
+            return 0u;
         size = alignUp(std::max(size, 1u), 16u);
         alignment = std::max<uint32_t>(alignment, 4u);
         if (fixed)
         {
             const uint32_t address = *fixed;
-            if (address < HeapBase || address + size > HeapLimit)
+            if (address < HeapBase || address > HeapLimit || size > HeapLimit - address)
                 return 0u;
             for (const auto &block : m_allocations)
                 if (address < block.address + block.size && block.address < address + size)
@@ -299,7 +357,9 @@ namespace ps2x::iop::detail
             return address;
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
+        // First fit from the heap base, so freed holes are reused (sysmem AllocSysMemory LOW semantics).
+        // Starting at a monotonic cursor exhausted the heap in long sessions (e.g. AE3's ExSt ring got 0).
+        uint32_t candidate = alignUp(HeapBase, alignment);
         for (;;)
         {
             bool overlap = false;
@@ -323,6 +383,30 @@ namespace ps2x::iop::detail
         return candidate;
     }
 
+    uint32_t IopMemory::allocateHigh(uint32_t size, uint32_t alignment)
+    {
+        if (size==0u || size>HeapLimit-HeapBase || alignment<4u ||
+            alignment>HeapLimit-HeapBase || (alignment&(alignment-1u))!=0u) return 0u;
+        size=alignUp(size,16u);
+        uint32_t candidate=(HeapLimit-size)&~(alignment-1u);
+        for (;;)
+        {
+            if (candidate<HeapBase) return 0u;
+            bool overlap=false;
+            for (const auto &block:m_allocations)
+            {
+                if (candidate<block.address+block.size && block.address<candidate+size)
+                {
+                    if (block.address<HeapBase+size) return 0u;
+                    candidate=(block.address-size)&~(alignment-1u);
+                    overlap=true;
+                    break;
+                }
+            }
+            if (!overlap) return allocate(size,alignment,candidate);
+        }
+    }
+
     bool IopMemory::freeAllocation(uint32_t address)
     {
         const auto block = std::find_if(m_allocations.begin(), m_allocations.end(),
@@ -337,9 +421,58 @@ namespace ps2x::iop::detail
         return true;
     }
 
+    namespace
+    {
+        template <typename Visit>
+        void forEachFreeHeapBlock(const std::vector<IopMemory::Allocation> &allocations, Visit visit)
+        {
+            std::vector<std::pair<uint32_t, uint32_t>> used;
+            used.reserve(allocations.size());
+            for (const auto &block : allocations)
+            {
+                const uint32_t begin = std::max(block.address, IopMemory::HeapBase);
+                const uint32_t end = std::min(block.address + block.size, IopMemory::HeapLimit);
+                if (begin < end)
+                    used.emplace_back(begin, end);
+            }
+            std::sort(used.begin(), used.end());
+            uint32_t cursor = IopMemory::HeapBase;
+            // Measure in allocate()'s 16-byte granularity, so QueryMaxFreeMemSize is always allocatable.
+            const auto usable = [](uint32_t begin, uint32_t end)
+            {
+                const uint32_t first = (begin + 15u) & ~15u;
+                const uint32_t last = end & ~15u;
+                return last > first ? last - first : 0u;
+            };
+            for (const auto &[begin, end] : used)
+            {
+                if (begin > cursor)
+                    visit(usable(cursor, begin));
+                cursor = std::max(cursor, end);
+            }
+            if (cursor < IopMemory::HeapLimit)
+                visit(usable(cursor, IopMemory::HeapLimit));
+        }
+    }
+
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        uint32_t largest = 0u;
+        forEachFreeHeapBlock(m_allocations, [&](uint32_t size) { largest = std::max(largest, size); });
+        return largest;
+    }
+
+    uint32_t IopMemory::totalFreeMemory() const
+    {
+        uint32_t total = 0u;
+        forEachFreeHeapBlock(m_allocations, [&](uint32_t size) { total += size; });
+        return total;
+    }
+
+    bool IopMemory::isRamRange(uint32_t address, size_t size) noexcept
+    {
+        const uint32_t phys = physicalAddress(address);
+        return phys <= RamSize && size <= RamSize - phys;
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const

@@ -220,7 +220,14 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        if (!runtime.loadELF(filePathStr))
+        std::string cdImagePathStr;
+        if (argc >= 3 && argv[2] && argv[2][0] != '\0')
+        {
+            cdImagePathStr = argv[2];
+            std::cout << "Using argv CD image path: " << cdImagePathStr << std::endl;
+        }
+
+        if (!runtime.loadELF(filePathStr, cdImagePathStr))
         {
             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
             return 1;

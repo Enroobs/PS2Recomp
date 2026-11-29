@@ -2,6 +2,11 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "../../ps2xRuntime/src/lib/ps2_iop_host.h"
+#include "../../ps2xRuntime/src/lib/Kernel/Stubs/CD.h"
+#include "../../ps2xIOP/src/emulator/core/iop_memory.h"
+#include "../../ps2xIOP/src/emulator/core/iop_kernel.h"
+#include "../../ps2xIOP/src/emulator/imports/iop_cdvd.h"
 
 #include <filesystem>
 #include <fstream>
@@ -10,6 +15,7 @@
 #include <vector>
 #include <cstring>
 #include <chrono>
+#include <memory>
 
 using namespace ps2_syscalls;
 
@@ -741,6 +747,75 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead should succeed when cdImage is configured");
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
+        });
+
+        tc.Run("sceCdReadIOPm targets private IOP RAM and rejects invalid transfers", [](TestCase &t)
+        {
+            TestContext test;
+            auto runtime=std::make_unique<PS2Runtime>();
+            std::vector<uint8_t> sector(2048u,0x5Au), readback(2048u);
+            std::memcpy(sector.data(),"IOP-only",8u);
+            const auto imagePath=test.paths.base/"iop-disc.iso";
+            {
+                std::ofstream output(imagePath,std::ios::binary);
+                output.write(reinterpret_cast<const char*>(sector.data()),sector.size());
+            }
+            PS2Runtime::IoPaths paths;
+            paths.elfDirectory=test.paths.cdRoot; paths.hostRoot=test.paths.cdRoot;
+            paths.cdRoot=test.paths.cdRoot; paths.mcRoot=test.paths.mcRoot; paths.cdImage=imagePath;
+            PS2Runtime::setIoPaths(paths);
+            const uint32_t destination=runtime->allocateIopMemory(2048u,64u);
+            t.IsTrue(destination!=0u,"private IOP allocation failed");
+            std::memset(test.rdram.data()+destination,0xA5,2048u);
+            clearContext(test.ctx);
+            setRegU32(test.ctx,4,0u); setRegU32(test.ctx,5,1u); setRegU32(test.ctx,6,destination);
+            ps2_stubs::sceCdReadIOPm(test.rdram.data(),&test.ctx,runtime.get());
+            t.Equals(getRegS32(&test.ctx,2),1,"IOP disc read should succeed");
+            t.IsTrue(runtime->readIopMemory(destination,readback.data(),readback.size()) && readback==sector,
+                     "disc payload did not reach private IOP RAM");
+            const std::vector<uint8_t> sentinel(2048u,0xA5);
+            t.IsTrue(std::memcmp(test.rdram.data()+destination,sentinel.data(),sentinel.size())==0,
+                     "IOP disc read aliased EE RAM");
+            setRegU32(test.ctx,4,4u);
+            ps2_stubs::sceCdReadIOPm(test.rdram.data(),&test.ctx,runtime.get());
+            t.Equals(getRegS32(&test.ctx,2),0,"out-of-image read should fail");
+            t.IsTrue(runtime->readIopMemory(destination,readback.data(),readback.size()) && readback==sector,
+                     "failed read changed the prior IOP payload");
+            setRegU32(test.ctx,4,0u); setRegU32(test.ctx,6,0x1FFFF0u);
+            ps2_stubs::sceCdReadIOPm(test.rdram.data(),&test.ctx,runtime.get());
+            t.Equals(getRegS32(&test.ctx,2),0,"IOP range overflow should fail");
+            setRegU32(test.ctx,6,destination); setRegU32(test.ctx,5,0xFFFFFFFFu);
+            ps2_stubs::sceCdReadIOPm(test.rdram.data(),&test.ctx,runtime.get());
+            t.Equals(getRegS32(&test.ctx,2),0,"sector-count overflow should fail without allocating");
+        });
+        tc.Run("Physical IOP disc reads share EE-mapped file sectors", [](TestCase &t)
+        {
+            TestContext test;
+            auto runtime=std::make_unique<PS2Runtime>();
+            PS2IopHostAdapter host(*runtime);
+            std::vector<uint8_t> payload(2048u,0x5Au), readback(2048u);
+            const auto filePath=test.paths.cdRoot/"SHARED.BIN";
+            {std::ofstream output(filePath,std::ios::binary);output.write(reinterpret_cast<const char*>(payload.data()),payload.size());}
+            constexpr uint32_t path=0x1000u, result=0x2000u;
+            writeGuestString(test.rdram.data(),path,"\\SHARED.BIN;1");
+            clearContext(test.ctx);setRegU32(test.ctx,4,result);setRegU32(test.ctx,5,path);
+            ps2_stubs::sceCdSearchFile(test.rdram.data(),&test.ctx,runtime.get());
+            t.Equals(getRegS32(&test.ctx,2),1,"EE did not map the synthetic file");
+            const uint32_t lsn=readGuestU32(test.rdram.data(),result);
+            t.IsTrue(lsn>=0x100000u,"Expected mapped file-sector namespace");
+            auto memory=std::make_unique<ps2x::iop::detail::IopMemory>();
+            ps2x::iop::detail::IopKernel kernel(*memory);
+            ps2x::iop::detail::IopCdvd drive(host,*memory,kernel);
+            const uint32_t destination=memory->allocate(2048u,16u);
+            ps2x::iop::detail::IopCpuState cpu{};
+            cpu.gpr[4]=lsn;cpu.gpr[5]=1u;cpu.gpr[6]=destination;
+            t.IsTrue(drive.dispatchImport(6u,cpu) && cpu.gpr[2]==1u,"Physical IOP used a different disc sector catalog");
+            t.IsTrue(memory->readRam(destination,readback.data(),readback.size()) && readback==payload,
+                     "IOP did not receive the EE-mapped file's actual bytes");
+            cpu.gpr[4]=0xFFFFFFFEu;
+            t.IsTrue(drive.dispatchImport(6u,cpu) && cpu.gpr[2]==0u,"Invalid host-owned sector fell back to another image");
+            t.IsTrue(memory->readRam(destination,readback.data(),readback.size()) && readback==payload,
+                     "Failed shared read damaged the prior private IOP payload");
         });
     });
 }

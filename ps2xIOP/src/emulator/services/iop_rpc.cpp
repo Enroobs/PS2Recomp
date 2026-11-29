@@ -1,4 +1,5 @@
 #include "iop_rpc.h"
+#include <cstdio>
 
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
@@ -8,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -21,7 +24,15 @@ namespace ps2x::iop::detail
     void IopRpcBridge::reset()
     {
         m_servers.clear();
+        m_loopStacks.clear();
+        m_sregs.fill(0u);
+        m_cmdHandlers.clear();
+        m_pendingCommands.clear();
+        m_commandPacket=0u;
+        m_userTable=m_systemTable=0u;
+        m_userCount=m_systemCount=32u;
         m_nextDmaId = 1u;
+        m_dmaTraceLines.fill(0u);
         m_sifInitialized = false;
     }
 
@@ -39,6 +50,7 @@ namespace ps2x::iop::detail
             setV0(0u);
             return true;
         case 7: // sceSifSetDma
+        case 32: // sceSifSetDmaIntr: completion is scheduled by the IOP executor.
         {
             constexpr uint32_t kDescriptorSize = 16u;
             constexpr uint32_t kMaxDescriptors = 32u;
@@ -65,6 +77,42 @@ namespace ps2x::iop::detail
                 return true;
             }
 
+            static const bool trace = [] {
+                const char *value = std::getenv("PS2X_INPUT_TRACE");
+                return value && *value == '1';
+            }();
+            // Keep rare global/status publications visible after frequent pad samples.
+            if (trace && m_dmaTraceLines[ordinal == 7u ? 0u : 1u]++ < 64u)
+            {
+                std::ostringstream out;
+                out << "[SIF:iop-dma-descriptors] ordinal=" << ordinal << " pc=0x" << std::hex << cpu.pc
+                    << " table=0x" << descriptorAddress << " count=" << std::dec << descriptorCount;
+                if (ordinal == 7u)
+                {
+                    uint32_t parent = 0u;
+                    if (m_memory.readRam(cpu.gpr[29] + 0x9Cu, &parent, sizeof(parent)))
+                        out << " stackParent=0x" << std::hex << parent;
+                }
+                for (uint32_t i = 0u; i < descriptorCount; ++i)
+                {
+                    out << " [src=0x" << std::hex << descriptorWords[i * 4u]
+                        << " dst=0x" << descriptorWords[i * 4u + 1u]
+                        << " size=0x" << descriptorWords[i * 4u + 2u]
+                        << " attr=0x" << descriptorWords[i * 4u + 3u];
+                    if (ordinal == 7u && static_cast<int32_t>(descriptorWords[i * 4u + 2u]) >= 16)
+                    {
+                        std::array<uint32_t, 4> words{};
+                        if (m_memory.readRam(descriptorWords[i * 4u], words.data(), sizeof(words)))
+                        {
+                            out << " firstWords=";
+                            for (const uint32_t word : words) out << ' ' << word;
+                        }
+                    }
+                    out << ']';
+                }
+                m_host.log(LogLevel::Debug, out.str());
+            }
+
             std::array<PendingTransfer, kMaxDescriptors> pending{};
             uint32_t pendingCount = 0u;
             uint32_t largestTransfer = 0u;
@@ -77,7 +125,7 @@ namespace ps2x::iop::detail
                     continue;
 
                 const uint32_t size = static_cast<uint32_t>(signedSize);
-                if (!m_memory.ownsRamRange(source, size))
+                if (!IopMemory::isRamRange(source, size))
                 {
                     setV0(0u);
                     return true;
@@ -131,7 +179,7 @@ namespace ps2x::iop::detail
         }
     }
 
-    bool IopRpcBridge::dispatchSifCmdImport(uint16_t ordinal, IopCpuState &cpu)
+    bool IopRpcBridge::dispatchSifCmdImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor *executor)
     {
         const auto setV0 = [&](uint32_t value)
         {
@@ -141,19 +189,48 @@ namespace ps2x::iop::detail
         {
         case 4: // InitCmd
         case 5:
-        case 6:
-        case 7:
-        case 8:
-        case 9:
-        case 10:
-        case 11:
         case 14: // InitRpc
         case 15:
         case 16:
             setV0(0);
             return true;
+        case 6: // SifGetSreg: IOP-local software register bank.
+            setV0(cpu.gpr[4] < m_sregs.size() ? m_sregs[cpu.gpr[4]] : 0u);
+            return true;
+        case 7: // SifSetSreg does not implicitly write the EE register bank.
+            if (cpu.gpr[4] < m_sregs.size())
+                m_sregs[cpu.gpr[4]] = cpu.gpr[5];
+            setV0(0u);
+            return true;
+        case 8: // SetCmdBuffer
+        case 9: // SetSysCmdBuffer
+        {
+            const uint32_t count=cpu.gpr[5];
+            if (count>256u || !m_memory.ownsRamRange(cpu.gpr[4],count*8u)) { setV0(0u); return true; }
+            uint32_t &table=ordinal==8u ? m_userTable : m_systemTable;
+            uint32_t &capacity=ordinal==8u ? m_userCount : m_systemCount;
+            const uint32_t previous=table;
+            table=cpu.gpr[4]; capacity=count;
+            setV0(previous);
+            return true;
+        }
+        case 10: // AddCmdHandler: retain the installing module's gp.
+        {
+            const uint32_t command=cpu.gpr[4], index=command&0x7FFFFFFFu;
+            const uint32_t count=(command&0x80000000u) ? m_systemCount : m_userCount;
+            if (index>=count || !m_memory.ownsRamRange(cpu.gpr[5],8u)) {setV0(0xFFFFFFFFu);return true;}
+            m_cmdHandlers[command]={cpu.gpr[5],cpu.gpr[6],cpu.gpr[28]};
+            setV0(0u);
+            return true;
+        }
+        case 11: // RemoveCmdHandler
+            m_cmdHandlers.erase(cpu.gpr[4]);
+            setV0(0u);
+            return true;
         case 12: // sceSifSendCmd
         case 13: // isceSifSendCmd
+        case 28: // sceSifSendCmdIntr
+        case 29: // isceSifSendCmdIntr
         {
             constexpr uint32_t kHeaderSize = 16u;
             constexpr uint32_t kMaxPacketSize = 112u;
@@ -164,10 +241,34 @@ namespace ps2x::iop::detail
             const uint32_t stackPointer = cpu.gpr[29];
             const uint32_t extraDestination = m_memory.read32(stackPointer + 16u);
             const int32_t signedExtraSize = static_cast<int32_t>(m_memory.read32(stackPointer + 20u));
+            const uint32_t callback=(ordinal==28u || ordinal==29u) ? m_memory.read32(stackPointer+24u) : 0u;
+            const uint32_t callbackArgument=callback ? m_memory.read32(stackPointer+28u) : 0u;
+            // Diagnostics: a SendCmd that returns 0 makes callers like AE3 file3.irx retry forever.
+            const auto reportSendFailure = [&](const char *reason)
+            {
+                static uint64_t failures = 0u;
+                ++failures;
+                if (failures <= 20u || (failures % 100000u) == 0u)
+                {
+                    std::fprintf(stderr,
+                        "[IOP:sendcmd-fail] reason=%s ordinal=%u cmd=0x%08x packet=0x%x size=0x%x src=0x%x dst=0x%x "
+                        "extra=%d cb=0x%x ra=0x%x count=%llu\n",
+                        reason, static_cast<unsigned>(ordinal), commandId, packetAddress, packetSize, extraSource,
+                        extraDestination, signedExtraSize, callback, cpu.gpr[31],
+                        static_cast<unsigned long long>(failures));
+                }
+            };
 
             if (packetAddress == 0u || packetSize < kHeaderSize || packetSize > kMaxPacketSize ||
                 !m_memory.ownsRamRange(packetAddress, packetSize))
             {
+                reportSendFailure("packet");
+                setV0(0u);
+                return true;
+            }
+            if (callback && (!executor || !m_memory.ownsRamRange(callback,8u)))
+            {
+                reportSendFailure(executor ? "callback-range" : "no-executor");
                 setV0(0u);
                 return true;
             }
@@ -175,6 +276,7 @@ namespace ps2x::iop::detail
             std::array<uint8_t, kMaxPacketSize> packet{};
             if (!m_memory.readRam(packetAddress, packet.data(), packetSize))
             {
+                reportSendFailure("packet-read");
                 setV0(0u);
                 return true;
             }
@@ -183,10 +285,12 @@ namespace ps2x::iop::detail
             if (signedExtraSize > 0)
             {
                 extraSize = static_cast<uint32_t>(signedExtraSize);
-                if (extraSource == 0u || extraDestination == 0u ||
-                    !m_memory.ownsRamRange(extraSource, extraSize) ||
+                // Real SIF DMA accepts any physical IOP RAM source and any EE address; address 0 is not special.
+                // Rejecting it made AE3's file3.irx retry sceSifSendCmdIntr forever and starve the IOP.
+                if (!IopMemory::isRamRange(extraSource, extraSize) ||
                     !m_host.writeGuest(extraDestination, m_memory.ram().data() + IopMemory::physicalAddress(extraSource), extraSize))
                 {
+                    reportSendFailure(!IopMemory::isRamRange(extraSource, extraSize) ? "extra-src-range" : "extra-dst-write");
                     setV0(0u);
                     return true;
                 }
@@ -205,6 +309,8 @@ namespace ps2x::iop::detail
             const uint32_t dmaId = m_nextDmaId++;
             if (m_nextDmaId == 0u || m_nextDmaId > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
                 m_nextDmaId = 1u;
+            if (callback)
+                (void)executor->executeGuestFunctionWithBudget(callback,callbackArgument,0u,0u,0u,cpu.gpr[28],100000u);
             setV0(dmaId);
             return true;
         }
@@ -241,7 +347,14 @@ namespace ps2x::iop::detail
             setV0(0);
             return true;
         case 22: // RpcLoop
+        {
+            // Remember the free stack below the parked server thread for its RPC handlers.
+            constexpr uint32_t kLoopStackGap = 0x40u;
+            const uint32_t sp = cpu.gpr[29] & ~15u;
+            if (sp > kLoopStackGap + 0x400u && cpu.gpr[4] != 0u)
+                m_loopStacks[cpu.gpr[4]] = LoopStack{sp - kLoopStackGap, false, m_kernel.currentThreadId()};
             m_kernel.sleepCurrent(cpu);
+        }
             setV0(0);
             return true;
         case 23:
@@ -264,8 +377,6 @@ namespace ps2x::iop::detail
         case 25:
         case 26:
         case 27:
-        case 28:
-        case 29:
             setV0(0);
             return true;
         default:
@@ -275,13 +386,39 @@ namespace ps2x::iop::detail
 
     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)
     {
+        return handleRpcImpl(request, executor, nullptr);
+    }
+
+    RpcResult IopRpcBridge::handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source, IopGuestExecutor &executor)
+    {
+        return handleRpcImpl(request, executor, &source);
+    }
+
+    RpcResult IopRpcBridge::handleRpcImpl(const RpcRequest &request, IopGuestExecutor &executor, const uint32_t *iopSource)
+    {
         RpcResult result{};
         const auto serverIt = m_servers.find(request.sid);
         if (serverIt == m_servers.end() || serverIt->second.function == 0u)
             return result;
 
-        RpcServer &server = serverIt->second;
-        if (request.send.size != 0u && server.buffer != 0u)
+        // Threaded dispatch may run workers that alter the server registry.
+        const RpcServer server = serverIt->second;
+        if (iopSource && request.send.size != 0u)
+        {
+            const uint32_t source = IopMemory::physicalAddress(*iopSource);
+            const uint32_t destination = IopMemory::physicalAddress(server.buffer);
+            const uint32_t size = request.send.size;
+            if (server.buffer == 0u || source >= IopMemory::RamSize || destination >= IopMemory::RamSize ||
+                size > IopMemory::RamSize - source || size > IopMemory::RamSize - destination)
+                return result;
+            // Snapshot first: proxy and registered buffers may overlap. No EE
+            // allocation or write is needed for data already on the IOP side.
+            std::vector<uint8_t> payload(size);
+            if (!m_memory.readRam(source, payload.data(), payload.size()) ||
+                !m_memory.writeRam(destination, payload.data(), payload.size()))
+                return result;
+        }
+        else if (!iopSource && request.send.size != 0u && server.buffer != 0u)
         {
             const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));
             if (copySize != 0u)
@@ -292,12 +429,55 @@ namespace ps2x::iop::detail
             }
         }
 
-        uint32_t returnPointer = executor.executeGuestFunction(server.function,
+        uint32_t borrowedStackTop = 0u;
+        LoopStack *loopStack = nullptr;
+        if (server.queue != 0u)
+        {
+            auto found = m_loopStacks.find(server.queue);
+            if (found != m_loopStacks.end() && !found->second.busy)
+            {
+                // Borrow only while the owner still sleeps in its loop on the stack the top points into.
+                // A deleted/restarted owner's stack may have been freed and reused by the heap.
+                const IopThread *owner = m_kernel.findThread(found->second.owner);
+                const auto block = m_memory.allocationContaining(found->second.top - 1u);
+                if (!owner || owner->state != IopThreadState::Sleep || owner->stackBase == 0u ||
+                    !block || block->address != owner->stackBase)
+                {
+                    m_loopStacks.erase(found);
+                    found = m_loopStacks.end();
+                }
+            }
+            if (found != m_loopStacks.end() && !found->second.busy)
+            {
+                loopStack = &found->second;
+                loopStack->busy = true;
+                borrowedStackTop = loopStack->top;
+            }
+        }
+        const auto returned = executor.executeRpcFunction(server.function,
                                                                request.function,
                                                                server.buffer,
                                                                request.send.size,
                                                                0u,
-                                                               server.gp);
+                                                               server.gp,
+                                                               borrowedStackTop);
+        if (loopStack && returned)
+        {
+            // Re-find: the handler may have registered servers (rehashing the map).
+            const auto found = m_loopStacks.find(server.queue);
+            if (found != m_loopStacks.end())
+                found->second.busy = false;
+        }
+        if (!returned)
+        {
+            // The native request was accepted but did not finish. Do not fall
+            // through to HLE, copy a partial reply, or fabricate completion.
+            result.handled = true;
+            result.callbackPolicy = CallbackPolicy::Suppress;
+            result.serverDispatchPolicy = ServerDispatchPolicy::Suppress;
+            return result;
+        }
+        uint32_t returnPointer = *returned;
         if (returnPointer == 0u)
             returnPointer = server.buffer;
         if (request.receive.address != 0u && request.receive.size != 0u && returnPointer != 0u)
@@ -318,6 +498,43 @@ namespace ps2x::iop::detail
         result.signalNowaitCompletion = true;
         result.signalCompletion = true;
         return result;
+    }
+
+    bool IopRpcBridge::receiveCommand(const void *packet, size_t size)
+    {
+        if (!packet || size < 16u || size > 112u) return false;
+        std::array<uint32_t, 28> words{};
+        std::memcpy(words.data(), packet, size);
+        if ((words[0] & 0xFFu) != size) return false;
+        if (words[2] == 0x80000001u && size == 24u && words[4] < m_sregs.size())
+        {
+            m_sregs[words[4]] = words[5];
+            return true;
+        }
+        if (m_cmdHandlers.find(words[2])!=m_cmdHandlers.end() && m_pendingCommands.size()<64u)
+        {
+            const auto *bytes=static_cast<const uint8_t*>(packet);
+            m_pendingCommands.emplace_back(bytes,bytes+size);
+            return true;
+        }
+        return false;
+    }
+
+    void IopRpcBridge::dispatchPendingCommands(IopGuestExecutor &executor)
+    {
+        if (m_pendingCommands.empty()) return;
+        if (m_commandPacket==0u) m_commandPacket=m_memory.allocate(112u,16u);
+        if (m_commandPacket==0u) return;
+        // One command per scheduler boundary; actual IOP instructions handle it.
+        const auto packet=std::move(m_pendingCommands.front());
+        m_pendingCommands.pop_front();
+        uint32_t command=0u;
+        std::memcpy(&command,packet.data()+8u,4u);
+        const auto found=m_cmdHandlers.find(command);
+        if (found==m_cmdHandlers.end()) return;
+        const CmdHandler handler=found->second;
+        if (!m_memory.writeRam(m_commandPacket,packet.data(),packet.size())) return;
+        (void)executor.executeGuestFunctionWithBudget(handler.function,m_commandPacket,handler.argument,0u,0u,handler.gp,100000u);
     }
 
     void IopRpcBridge::onSifTransfer(const SifTransfer &transfer)

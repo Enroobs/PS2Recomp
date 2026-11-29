@@ -1,4 +1,6 @@
 #include "iop_emulator.h"
+#include "devices/iop_sio2.h"
+#include "devices/iop_spu2.h"
 #include "imports/iop_cdvd.h"
 #include "core/iop_cpu.h"
 #include "imports/iop_heaplib.h"
@@ -18,8 +20,11 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdlib>
 #include <map>
+#include <limits>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -93,8 +98,15 @@ namespace ps2x::iop::detail
             uint32_t argument = 0u;
         };
 
+        struct ThreadAlarm
+        {
+            ScheduledGuestCallback callback;
+            uint64_t sequence = 0u;
+        };
+
         explicit Impl(IopHost &hostRef)
             : host(hostRef),
+              sio2(host, memory),
               sysmem(host, memory),
               kernel(memory),
               cdvd(host, memory, kernel),
@@ -116,6 +128,11 @@ namespace ps2x::iop::detail
         void reset()
         {
             memory.reset();
+            sio2.reset();
+            memory.attachSio2(&sio2);
+            spu2.attachClock(&totalCycles);
+            spu2.reset();
+            memory.attachSpu2(&spu2);
             kernel.reset();
             modules.clear();
             imports.reset();
@@ -126,10 +143,20 @@ namespace ps2x::iop::detail
             ioman.reset();
             pendingDmaInterrupts.clear();
             pendingGuestCallbacks.clear();
+            pendingSifDmaCompletions.clear();
+            pendingThreadAlarms.clear();
+            activeThreadAlarm.reset();
+            activeThreadAlarmCancelled = false;
+            nextThreadAlarmSequence = 1u;
+            servicingThreadAlarms = false;
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
             totalCycles = 0;
             totalInstructions = 0;
+            threadTraceCount = 0u;
+            sifDmaTraceCount = 0u;
+            iopPcTraceCount = 0u;
+            nextThreadTrace = 1000000u;
             eeCycleCarry = 0;
             activeCpu = nullptr;
             lastError.clear();
@@ -268,6 +295,52 @@ namespace ps2x::iop::detail
 
             if (iequals(call.library, "thbase") || iequals(call.library, "threadman"))
             {
+                if (call.ordinal >= 35u && call.ordinal <= 38u)
+                {
+                    constexpr uint64_t minWait = kIopClockHz / 10000u; // SDK: 100 microseconds.
+                    if (call.ordinal <= 36u)
+                    {
+                        std::array<uint32_t, 2> clock{};
+                        if (!memory.ownsRamRange(a0, sizeof(clock)) ||
+                            !memory.readRam(a0, clock.data(), sizeof(clock)) ||
+                            !memory.ownsRamRange(cpu.gpr[5], 8u))
+                        {
+                            setV0(static_cast<uint32_t>(-402));
+                            return ImportDisposition::Handled;
+                        }
+                        for (const auto &[due, alarm] : pendingThreadAlarms)
+                            if (alarm.callback.function == cpu.gpr[5] && alarm.callback.argument == cpu.gpr[6])
+                            {
+                                setV0(static_cast<uint32_t>(-104));
+                                return ImportDisposition::Handled;
+                            }
+                        if (pendingThreadAlarms.size() >= 256u)
+                        {
+                            setV0(static_cast<uint32_t>(-400));
+                            return ImportDisposition::Handled;
+                        }
+                        const uint64_t ticks = std::max(minWait, uint64_t{clock[0]} | (uint64_t{clock[1]} << 32u));
+                        if (clock[1] == 0u && clock[0] < minWait)
+                            memory.write32(a0, static_cast<uint32_t>(minWait));
+                        const uint64_t due = totalCycles + std::min(ticks, UINT64_MAX - totalCycles);
+                        pendingThreadAlarms.emplace(due, ThreadAlarm{
+                            {cpu.gpr[5], cpu.gpr[28], cpu.gpr[6]}, nextThreadAlarmSequence++});
+                        setV0(0u);
+                    }
+                    else
+                    {
+                        bool removed = false;
+                        for (auto alarm = pendingThreadAlarms.begin(); alarm != pendingThreadAlarms.end();)
+                            if (alarm->second.callback.function == a0 && alarm->second.callback.argument == cpu.gpr[5])
+                            {
+                                alarm = pendingThreadAlarms.erase(alarm);
+                                removed = true;
+                            }
+                            else ++alarm;
+                        setV0(removed ? 0u : static_cast<uint32_t>(-105));
+                    }
+                    return ImportDisposition::Handled;
+                }
                 return kernel.dispatchThreadImport(call.ordinal, cpu, totalCycles)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
@@ -286,7 +359,7 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "sifcmd"))
             {
-                return rpc.dispatchSifCmdImport(call.ordinal, cpu)
+                return rpc.dispatchSifCmdImport(call.ordinal, cpu, this)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
             }
@@ -318,7 +391,31 @@ namespace ps2x::iop::detail
                 return ImportDisposition::Handled;
             if (iequals(call.library, "sifman"))
             {
-                return rpc.dispatchSifManImport(call.ordinal, cpu)
+                const bool handled = rpc.dispatchSifManImport(call.ordinal, cpu);
+                if (handled && call.ordinal == 32u)
+                {
+                    // The bridge has already validated and committed the actual DMA.
+                    // Defer the native completion callback, preserving its module GP
+                    // and userdata. Rejected transfers must not signal completion.
+                    if (cpu.gpr[2] != 0u && cpu.gpr[6] != 0u)
+                        pendingSifDmaCompletions.emplace(totalCycles + 1u,
+                            ScheduledGuestCallback{cpu.gpr[6], cpu.gpr[28], cpu.gpr[7]});
+                    static const bool trace = [] {
+                        const char *value = std::getenv("PS2X_INPUT_TRACE");
+                        return value && *value == '1';
+                    }();
+                    if (trace && sifDmaTraceCount++ < 16u)
+                    {
+                        std::ostringstream out;
+                        out << "[SIF:dma-completion] pc=0x" << std::hex << cpu.pc
+                            << " descriptors=0x" << cpu.gpr[4] << " count=" << std::dec << cpu.gpr[5]
+                            << " callback=0x" << std::hex << cpu.gpr[6]
+                            << " userdata=0x" << cpu.gpr[7] << " gp=0x" << cpu.gpr[28]
+                            << " dmaId=" << std::dec << cpu.gpr[2];
+                        log(LogLevel::Debug, out.str());
+                    }
+                }
+                return handled
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
             }
@@ -328,6 +425,13 @@ namespace ps2x::iop::detail
                 return ImportDisposition::Handled;
             if (iequals(call.library, "dmacman"))
             {
+                if (call.ordinal == 28u && (a0 == IopSio2::kDmaIn || a0 == IopSio2::kDmaOut))
+                {
+                    setV0(sio2.dmaRequest(a0, cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], memory.read32(cpu.gpr[29] + 16u)) ? 1u : 0u);
+                    return ImportDisposition::Handled;
+                }
+                if (call.ordinal == 32u && (a0 == IopSio2::kDmaIn || a0 == IopSio2::kDmaOut))
+                    (void)sio2.dmaTransfer(a0);
                 setV0(0);
                 return ImportDisposition::Handled;
             }
@@ -362,6 +466,35 @@ namespace ps2x::iop::detail
         {
             if (cpu.stopped)
                 return false;
+            // Optional bounded native-IOP observation; reads RAM without MMIO.
+            static const uint32_t tracePc = [] {
+                const char *value = std::getenv("PS2X_IOP_TRACE_PC");
+                return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+            }();
+            static const bool negativeOnly = [] {
+                const char *value = std::getenv("PS2X_IOP_TRACE_NEGATIVE");
+                return value && *value == '1';
+            }();
+            if (tracePc != 0u && physicalAddress(cpu.pc) == tracePc &&
+                (!negativeOnly || (cpu.gpr[2] & 0x80000000u) != 0u) && iopPcTraceCount < 64u)
+            {
+                ++iopPcTraceCount;
+                std::ostringstream out;
+                out << "[IOP:pc-observe] pc=0x" << std::hex << cpu.pc
+                    << " thread=" << std::dec << kernel.currentThreadId();
+                for (uint32_t r = 0u; r < 32u; ++r)
+                    out << " r" << std::dec << r << "=0x" << std::hex << cpu.gpr[r];
+                for (const uint32_t r : {4u, 16u, 29u})
+                {
+                    std::array<uint32_t, 40> words{};
+                    if (memory.readRam(cpu.gpr[r], words.data(), sizeof(words)))
+                    {
+                        out << " ram-r" << std::dec << r << '=' << std::hex;
+                        for (const uint32_t word : words) out << ' ' << word;
+                    }
+                }
+                log(LogLevel::Debug, out.str());
+            }
             if (cpu.pc == kThreadReturnSentinel || cpu.pc == kCallReturnSentinel)
             {
                 cpu.stopped = true;
@@ -410,6 +543,10 @@ namespace ps2x::iop::detail
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
                     servicePendingGuestCallbacks();
+                if (!servicingGuestCallbacks && !pendingSifDmaCompletions.empty())
+                    servicePendingSifDmaCompletions();
+                if (!pendingThreadAlarms.empty())
+                    servicePendingThreadAlarms();
             }
             activeCpu = previous;
             return static_cast<uint32_t>(totalInstructions - start);
@@ -421,7 +558,8 @@ namespace ps2x::iop::detail
                               uint32_t a2,
                               uint32_t a3,
                               uint32_t gp,
-                              uint32_t budget = kMaxCallInstructions)
+                              uint32_t budget = kMaxCallInstructions,
+                              bool *returnedNormally = nullptr)
         {
             struct CallDepthGuard
             {
@@ -456,6 +594,7 @@ namespace ps2x::iop::detail
             }
             cpu.gpr[31] = kCallReturnSentinel;
             runCpu(cpu, budget);
+            if (returnedNormally) *returnedNormally = cpu.pc == kCallReturnSentinel;
             return cpu.gpr[2];
         }
 
@@ -478,6 +617,12 @@ namespace ps2x::iop::detail
                                                 uint32_t instructionBudget) override
         {
             return callFunction(address, a0, a1, a2, a3, gp, instructionBudget);
+        }
+
+        std::optional<uint32_t> executeRpcFunction(uint32_t address,
+            uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t gp, uint32_t borrowedStackTop) override
+        {
+            return runThreadedFunction(address, a0, a1, a2, a3, gp, true, borrowedStackTop);
         }
 
         // Not that good to use exception handling for control flow but will do for now
@@ -553,6 +698,85 @@ namespace ps2x::iop::detail
             servicingGuestCallbacks = false;
         }
 
+        void servicePendingSifDmaCompletions()
+        {
+            if (servicingGuestCallbacks || memory.interruptControl() == 0u)
+                return;
+            servicingGuestCallbacks = true;
+            struct CallbackGuard
+            {
+                bool &active;
+                ~CallbackGuard() { active = false; }
+            } guard{servicingGuestCallbacks};
+
+            // Bound this pump to the entry queue size. A callback may submit
+            // another transfer, but may not make one service call run forever.
+            // Remove only the callback about to execute: stopModule can still
+            // cancel every other queued target without a stale local snapshot.
+            for (size_t remaining = pendingSifDmaCompletions.size(); remaining != 0u; --remaining)
+            {
+                if (memory.interruptControl() == 0u || pendingSifDmaCompletions.empty())
+                    break;
+                const auto next = pendingSifDmaCompletions.begin();
+                if (next->first > totalCycles)
+                    break;
+                const ScheduledGuestCallback callback = next->second;
+                pendingSifDmaCompletions.erase(next);
+                if (callback.function != 0u)
+                    (void)callFunction(callback.function, callback.argument,
+                        0u, 0u, 0u, callback.gp, 100000u);
+            }
+        }
+
+        void servicePendingThreadAlarms()
+        {
+            if (servicingThreadAlarms || servicingDmaInterrupts || servicingGuestCallbacks ||
+                memory.interruptControl() == 0u || pendingThreadAlarms.empty()) return;
+            servicingThreadAlarms = true;
+            const int previousThread = kernel.currentThreadId();
+            struct AlarmScope
+            {
+                Impl &owner;
+                int previous;
+                ~AlarmScope()
+                {
+                    owner.kernel.restoreCurrentThread(previous);
+                    owner.activeThreadAlarm.reset();
+                    owner.servicingThreadAlarms = false;
+                }
+            } guard{*this, previousThread};
+            const uint64_t sequenceLimit = nextThreadAlarmSequence;
+            for (size_t remaining = pendingThreadAlarms.size(); remaining != 0u; --remaining)
+            {
+                if (memory.interruptControl() == 0u || pendingThreadAlarms.empty()) break;
+                const auto next = pendingThreadAlarms.begin();
+                if (next->first > totalCycles || next->second.sequence >= sequenceLimit) break;
+                const uint64_t previousDue = next->first;
+                const ScheduledGuestCallback callback = next->second.callback;
+                pendingThreadAlarms.erase(next);
+                activeThreadAlarm = callback;
+                activeThreadAlarmCancelled = false;
+                kernel.restoreCurrentThread(0); // Native alarm callbacks are interrupt work, not a waiting thread.
+                bool normalReturn = false;
+                const uint32_t repeat = callFunction(callback.function, callback.argument,
+                    0u, 0u, 0u, callback.gp, 100000u, &normalReturn);
+                kernel.restoreCurrentThread(previousThread);
+                if (normalReturn && repeat != 0u && !activeThreadAlarmCancelled)
+                {
+                    const bool replaced = std::any_of(pendingThreadAlarms.begin(), pendingThreadAlarms.end(),
+                        [&](const auto &entry) { return entry.second.callback.function == callback.function &&
+                            entry.second.callback.argument == callback.argument; });
+                    if (!replaced && pendingThreadAlarms.size() < 256u)
+                    {
+                        const uint64_t delay = std::max<uint64_t>(repeat, kIopClockHz / 10000u);
+                        pendingThreadAlarms.emplace(previousDue + std::min(delay, UINT64_MAX - previousDue),
+                            ThreadAlarm{callback, nextThreadAlarmSequence++});
+                    }
+                }
+                activeThreadAlarm.reset();
+            }
+        }
+
         void runCycles(uint64_t cycles) noexcept
         {
             try
@@ -560,8 +784,11 @@ namespace ps2x::iop::detail
                 const uint64_t target = totalCycles + cycles;
                 while (totalCycles < target)
                 {
+                    rpc.dispatchPendingCommands(*this);
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
+                    servicePendingSifDmaCompletions();
+                    servicePendingThreadAlarms();
                     timrman.serviceDue(totalCycles, *this);
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
@@ -571,12 +798,31 @@ namespace ps2x::iop::detail
                             nextWake = std::min(nextWake, completionCycle);
                         if (!pendingGuestCallbacks.empty())
                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                        if (memory.interruptControl() != 0u && !pendingSifDmaCompletions.empty())
+                            nextWake = std::min(nextWake, pendingSifDmaCompletions.begin()->first);
+                        if (memory.interruptControl() != 0u && !pendingThreadAlarms.empty())
+                            nextWake = std::min(nextWake, pendingThreadAlarms.begin()->first);
                         nextWake = timrman.nextEventCycle(nextWake);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
                     const uint64_t before = totalCycles;
+                    const uint64_t instructionsBefore = totalInstructions;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    next->instructionsRun += totalInstructions - instructionsBefore;
+                    const bool traceLongRun=totalInstructions>=nextThreadTrace && nextThreadTrace<=8000000u;
+                    if (traceLongRun) nextThreadTrace+=1000000u;
+                    if (threadTraceCount++ < 16u || traceLongRun)
+                    {
+                        std::ostringstream out;
+                        out << "[IOP:thread] id=" << next->id << " entry=0x" << std::hex << next->entry
+                            << " pc=0x" << next->cpu.pc << " ra=0x" << next->cpu.gpr[31]
+                            << " op=0x" << memory.read32(next->cpu.pc) << " a0=0x" << next->cpu.gpr[4]
+                            << " a1=0x" << next->cpu.gpr[5] << std::dec
+                            << " instructions=" << (totalCycles-before) << " state=" << static_cast<int>(next->state)
+                            << " stopped=" << next->cpu.stopped << " yielded=" << next->cpu.yielded;
+                        log(LogLevel::Debug,out.str());
+                    }
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -586,6 +832,80 @@ namespace ps2x::iop::detail
             {
                 // Runtime scheduling must never throw through EeScheduler::accountCycles().
             }
+        }
+
+        std::optional<uint32_t> runModuleStart(uint32_t entry, uint32_t argc,
+            uint32_t argv, uint32_t gp)
+        {
+            return runThreadedFunction(entry, argc, argv, 0u, 0u, gp, false);
+        }
+
+        std::optional<uint32_t> runThreadedFunction(uint32_t entry, uint32_t a0,
+            uint32_t a1, uint32_t a2, uint32_t a3, uint32_t gp, bool rpcCall, uint32_t borrowedStackTop = 0u)
+        {
+            const int previousThread = kernel.currentThreadId();
+            const int loader = rpcCall ? kernel.createRpcCallThread(entry, gp, a0, a1, a2, a3, borrowedStackTop) :
+                kernel.createModuleStartThread(entry, gp, a0, a1);
+            if (loader == 0)
+            {
+                // Never fall back to a non-blocking CPU, but never drop a call silently either.
+                std::ostringstream dropped;
+                dropped << (rpcCall ? "[IOP:rpc-call-dropped] entry=0x" : "[IOP:module-start-dropped] entry=0x")
+                        << std::hex << entry << " reason=no-stack maxFree=0x" << memory.maxFreeMemory();
+                log(LogLevel::Error, dropped.str());
+                return std::nullopt;
+            }
+            struct LoaderScope
+            {
+                IopKernel &kernel;
+                int loader, previous;
+                CpuState *&active;
+                CpuState *previousCpu;
+                bool completed = false;
+                ~LoaderScope()
+                {
+                    active = previousCpu;
+                    if (completed)
+                        kernel.releaseModuleStartThread(loader);
+                    else
+                        kernel.suspendModuleStartThread(loader);
+                    kernel.restoreCurrentThread(previous);
+                }
+            } scope{kernel, loader, previousThread, activeCpu, activeCpu};
+            const uint64_t firstInstruction = totalInstructions;
+            const uint64_t deadline = totalCycles + 2u * kIopClockHz;
+            for (;;)
+            {
+                const IopThread *thread = kernel.findThread(loader);
+                if (!thread)
+                    break;
+                if (thread->state == IopThreadState::Dormant)
+                {
+                    if (!thread->exitedExplicitly && thread->cpu.pc == kThreadReturnSentinel)
+                    {
+                        scope.completed = true;
+                        return thread->cpu.gpr[2];
+                    }
+                    break; // A fault/ExitThread is not a returned start value.
+                }
+                if (totalCycles >= deadline ||
+                    totalInstructions - firstInstruction >= kMaxCallInstructions)
+                    break;
+                runCycles(std::min<uint64_t>(kDefaultSlice, deadline - totalCycles));
+            }
+            std::ostringstream out;
+            out << (rpcCall ? "[IOP:rpc-call-failed] entry=0x" : "[IOP:module-start-failed] entry=0x") << std::hex << entry
+                << " no normal return within the bounded loader context; storage quarantined until reset";
+            if (const IopThread *thread = kernel.findThread(loader))
+            {
+                out << " pc=0x" << std::hex << thread->cpu.pc << " ra=0x" << thread->cpu.gpr[31]
+                    << " sp=0x" << thread->cpu.gpr[29] << " state=" << std::dec << static_cast<int>(thread->state)
+                    << " waitId=" << thread->waitId << " waitBits=0x" << std::hex << thread->waitBits
+                    << " waitMode=0x" << thread->waitMode << " instructions=" << std::dec
+                    << (totalInstructions - firstInstruction);
+            }
+            log(LogLevel::Error, out.str());
+            return std::nullopt;
         }
 
         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
@@ -624,9 +944,12 @@ namespace ps2x::iop::detail
                     write8(args + argumentSize, 0u);
                 }
             }
-            const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
-            if (args)
-                freeAllocation(args);
+            const auto returned = runModuleStart(module.entry, argumentSize, args, module.gp);
+            // argv stays allocated: resident modules may keep pointers into it, and with heap hole reuse a
+            // freed argv block would be handed to the next allocation. It is a few bytes per module load.
+            if (!returned)
+                return result;
+            const uint32_t startResult = *returned;
             module.resident = startResult == 0u || startResult == 2u;
             result.moduleId = module.id;
             result.startResult = static_cast<int32_t>(startResult);
@@ -671,6 +994,22 @@ namespace ps2x::iop::detail
             kernel.terminateThreadsInRange(it->second.base, it->second.size);
             rpc.removeServersInRange(it->second.base, it->second.size);
             imports.eraseRange(it->second.base, it->second.size);
+            const auto ownsCallback = [&](uint32_t function) {
+                const uint32_t target = physicalAddress(function);
+                return target >= it->second.base && target - it->second.base < it->second.size;
+            };
+            for (auto alarm = pendingThreadAlarms.begin(); alarm != pendingThreadAlarms.end();)
+                if (ownsCallback(alarm->second.callback.function)) alarm = pendingThreadAlarms.erase(alarm);
+                else ++alarm;
+            if (activeThreadAlarm && ownsCallback(activeThreadAlarm->function)) activeThreadAlarmCancelled = true;
+            for (auto completion = pendingSifDmaCompletions.begin(); completion != pendingSifDmaCompletions.end();)
+            {
+                const uint32_t target = physicalAddress(completion->second.function);
+                if (target >= it->second.base && target - it->second.base < it->second.size)
+                    completion = pendingSifDmaCompletions.erase(completion);
+                else
+                    ++completion;
+            }
             modules.erase(it);
             kernel.cleanupDeadThreads();
             if (result)
@@ -680,6 +1019,8 @@ namespace ps2x::iop::detail
 
         IopHost &host;
         IopMemory memory;
+        IopSio2 sio2;
+        IopSpu2 spu2;
         IopSysmem sysmem;
         IopKernel kernel;
         IopCdvd cdvd;
@@ -697,10 +1038,20 @@ namespace ps2x::iop::detail
         std::map<int, Module> modules;
         std::map<int, uint64_t> pendingDmaInterrupts;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
+        std::multimap<uint64_t, ScheduledGuestCallback> pendingSifDmaCompletions;
+        std::multimap<uint64_t, ThreadAlarm> pendingThreadAlarms;
+        std::optional<ScheduledGuestCallback> activeThreadAlarm;
+        uint64_t nextThreadAlarmSequence = 1u;
+        bool activeThreadAlarmCancelled = false;
+        bool servicingThreadAlarms = false;
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
         uint64_t totalInstructions = 0;
+        uint32_t threadTraceCount = 0u;
+        uint32_t sifDmaTraceCount = 0u;
+        uint32_t iopPcTraceCount = 0u;
+        uint64_t nextThreadTrace = 1000000u;
         uint64_t eeCycleCarry = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
@@ -753,6 +1104,11 @@ namespace ps2x::iop::detail
         return m_impl->rpc.handleRpc(request, *m_impl);
     }
 
+    RpcResult IopEmulator::handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source)
+    {
+        return m_impl->rpc.handleRpcFromIopBuffer(request, source, *m_impl);
+    }
+
     bool IopEmulator::hasRpcServer(uint32_t sid) const noexcept
     {
         return m_impl->rpc.hasServer(sid);
@@ -761,6 +1117,25 @@ namespace ps2x::iop::detail
     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
     {
         m_impl->rpc.onSifTransfer(transfer);
+    }
+
+    bool IopEmulator::receiveSifCommand(const void *packet, size_t size)
+    {
+        return m_impl->rpc.receiveCommand(packet, size);
+    }
+
+    uint32_t IopEmulator::allocateMemoryHigh(uint32_t size, uint32_t alignment)
+    {
+        return m_impl->memory.allocateHigh(size,alignment);
+    }
+
+    ModuleLoadResult IopEmulator::loadModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize)
+    {
+        std::vector<uint8_t> image;
+        if (!IopModuleLoader::readElfFromIop(m_impl->memory,address,image)) return {true,-1,-1};
+        std::ostringstream tag;
+        tag << "iop-buffer@0x" << std::hex << address;
+        return m_impl->loadImage(tag.str(),image,arguments,argumentSize);
     }
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
@@ -820,6 +1195,22 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::threadCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->kernel.threadCount());
+    }
+
+    std::vector<std::string> IopEmulator::threadReport() const
+    {
+        std::vector<std::string> lines;
+        for (const auto &[id, thread] : m_impl->kernel.threads())
+        {
+            std::ostringstream out;
+            out << "iop-thread id=" << id << " entry=0x" << std::hex << thread.entry << " pc=0x" << thread.cpu.pc
+                << " ra=0x" << thread.cpu.gpr[31] << " sp=0x" << thread.cpu.gpr[29] << std::dec
+                << " state=" << static_cast<int>(thread.state) << " prio=0x" << std::hex << thread.priority
+                << " waitId=" << std::dec << thread.waitId << " waitBits=0x" << std::hex << thread.waitBits
+                << std::dec << " instructions=" << thread.instructionsRun;
+            lines.push_back(out.str());
+        }
+        return lines;
     }
 
     uint32_t IopEmulator::rpcServerCount() const noexcept
