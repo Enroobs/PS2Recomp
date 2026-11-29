@@ -75,7 +75,8 @@ I have not measured the build on any other machine.
   (`ps2xRuntime/include/ps2_vu0_macro_flags.h`). In my build a post-processing script applied it to seven
   generated game functions and removed their writes to vf0. That script and the generated code are not here,
   and the recompiler does not emit the helper yet, so nothing in this repository calls it.
-- **VU1 interpreter optimisations** that keep results bit-identical (commit hints, SSE2 flag path).
+- **VU1 interpreter optimisations** written to keep results bit-identical (commit hints, SSE2 flag path); the
+  arithmetic rewrites were tested against the old code, the rest were not.
 - **GS**: a render thread and an optional GPU backend through parallel-gs (`ps2xRuntime/gs_gpu/`,
   `ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp`).
 - **MPEG-2 movie decoding** through FFmpeg (`MpegRaw8Decoder.inl`; decoder only, the game-specific hook that
@@ -84,6 +85,10 @@ I have not measured the build on any other machine.
 - **Recompiler fixes** (`ps2xRecomp/src/lib/`, shuffle macros in `ps2xRuntime/include/ps2_runtime_macros.h`):
   SQRT.S operand, CVT.W.S saturation, MOVZ/MOVN 64-bit width, PMFHL.LW, the MMI exchange/rotate shuffles
   (PEXEH, PEXCH, PEXEW, PEXCW, PROT3W), function table emission order.
+- **Known open defect, not fixed here**: the recompiler still emits the sign-test branches BLTZ / BLEZ / BGTZ /
+  BGEZ (and their likely and link variants) as 32-bit comparisons (`ps2xRecomp/src/lib/control_flow_emitter.cpp`,
+  unchanged from upstream), where the R5900 tests the full 64-bit register. My generated game code has about
+  3,950 of them. I learned this after the baseline, from the fix list of Yuukii-i/ApeEscape3_Recomp.
 
 ## Credits
 
@@ -100,5 +105,11 @@ I have not measured the build on any other machine.
 
 ## Where the work continues
 
-After finding Yuukii-i's project, which runs the game at full speed, I moved my work onto their runtime fork;
-see the `ae3-fixes` branch of this repository. This branch stays as the record of my own build.
+After finding Yuukii-i's project I built it from source and compared the two: on my PC its hub ran at about
+60 frames per second, where mine runs at about 12% of real speed. I did not measure it beyond the hub. I
+decided to keep developing my own build, accuracy first, as a project of its own called **Open-Ape**. Its
+repository is not public yet; this branch stays as the record of the build it starts from.
+
+Separately, I ported one small fix of mine (controller selection by last use) onto Yuukii-i's runtime, which is
+their fork of PS2Recomp and the repository this branch lives in. It is commit `ede5300` on the `ae3-fixes`
+branch.

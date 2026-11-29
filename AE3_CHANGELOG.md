@@ -31,7 +31,12 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- Documentation only: `AE3.md` no longer says the work moved to the other runtime. I decided to keep developing
+  this build as its own project, Open-Ape. Two statements were corrected (not every VU1 speed-up was tested for
+  identical results; the recompiler's 32-bit sign-test branches are listed as a known open defect).
 - `ps2xRuntime/src/lib/ps2_runtime.cpp`: opt-in diagnostic `PS2X_AE3_FNSET=1`. Every two seconds it lists the
   game functions that started or stopped being called compared with the previous window. Written to compare
-  this build with the Yuukii-i build at the hub Data Desk, where their build froze and this one opened the
-  save menu. Off by default; no effect on behaviour.
+  this build with my local build of Yuukii-i/ApeEscape3_Recomp (their commit `c1c0c10`) at the hub Data Desk.
+  There the game kept running but the save menu did not open (their README lists a soft-lock at the hub save
+  station); in this build the menu opened. I reported what the comparison showed to them as issue #26 of
+  their repository. Off by default; no effect on behaviour.
