@@ -10,7 +10,7 @@ unchanged. Licence: GPL-3.0, as upstream.
 | Branch | What it is |
 |---|---|
 | `ae3-fixes` (default) | Yuukii-i's runtime at their commit `61b7e01`, plus my fixes listed below |
-| `main` | Unchanged copy of Yuukii-i's `main` at the time I forked |
+| `main` | Same files as Yuukii-i's `main` at the time I forked (`61b7e01`); the two extra commits are a README edit and its revert |
 | `ae3-original-build` | Not based on this fork's history: the runtime of my own, separate Ape Escape 3 build, which is built on ran-j/PS2Recomp. See `AE3.md` on that branch. The tag `before-yuukii-2026-11-29` marks its state before I came across Yuukii-i's project |
 
 ## My changes on `ae3-fixes`
