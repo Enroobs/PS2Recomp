@@ -1,6 +1,8 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include <cstring>
+#include <cstdlib>
+#include <cmath>
 
 extern void ps2xSafeLog(const char *fmt, ...);
 
@@ -14,6 +16,49 @@ inline bool ps2xSdlReadPad(uint16_t *, uint8_t *) { return false; }
 
 namespace
 {
+    // PS2X_GAMEPAD_INDEX=0..3 forces one host controller; anything else means "not set".
+    int explicitGamepadIndex()
+    {
+        const char *value = std::getenv("PS2X_GAMEPAD_INDEX");
+        return value && value[0] >= '0' && value[0] <= '3' && value[1] == '\0' ? value[0] - '0' : -1;
+    }
+
+    bool gamepadHasInput(int index)
+    {
+        for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
+            if (IsGamepadButtonDown(index, button))
+                return true;
+        for (int axis = GAMEPAD_AXIS_LEFT_X; axis <= GAMEPAD_AXIS_RIGHT_Y; ++axis)
+            if (std::fabs(GetGamepadAxisMovement(index, axis)) > 0.5f)
+                return true;
+        return false;
+    }
+
+    // Returns -1 when no controller is connected, or when the forced slot is empty. Without an explicit index,
+    // follows the controller that last had a button down or a stick deflected, and keeps it until another one
+    // is used. A device that reports input all the time (stuck button, axis resting past 0.5) would keep the
+    // selection; PS2X_GAMEPAD_INDEX is the way out in that case.
+    int selectHostGamepad()
+    {
+        static const int forced = explicitGamepadIndex();
+        if (forced >= 0)
+            return IsGamepadAvailable(forced) ? forced : -1;
+        static int active = -1;
+        if (active >= 0 && IsGamepadAvailable(active) && gamepadHasInput(active))
+            return active;
+        for (int index = 0; index < 4; ++index)
+            if (IsGamepadAvailable(index) && gamepadHasInput(index))
+                return active = index;
+        if (active < 0 || !IsGamepadAvailable(active))
+        {
+            active = -1;
+            for (int index = 0; index < 4 && active < 0; ++index)
+                if (IsGamepadAvailable(index))
+                    active = index;
+        }
+        return active;
+    }
+
     constexpr uint8_t kPadAnalogMarker = 0x73;
     constexpr uint8_t kPadStickCenter = 0x80;
 
@@ -62,16 +107,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
 
     uint16_t btns = 0xFFFFu;
-    // PERF-JG: first connected pad of the 4 raylib slots (was slot 0 only), logged when it changes
-    int kGamepad = -1;
-    for (int i = 0; i < 4; ++i)
-    {
-        if (IsGamepadAvailable(i))
-        {
-            kGamepad = i;
-            break;
-        }
-    }
+    // The pad the player last used among the 4 raylib slots (PS2X_GAMEPAD_INDEX=0..3 forces one), logged when
+    // it changes. Slot 0 can be a virtual pad (e.g. a keyboard's gamepad emulation); taking the first connected
+    // slot hid a real controller in a later slot behind it.
+    const int kGamepad = selectHostGamepad();
     const bool useGamepad = kGamepad >= 0;
     static int s_lastPad = -2;
     if (kGamepad != s_lastPad)
