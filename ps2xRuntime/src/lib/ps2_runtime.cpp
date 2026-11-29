@@ -1504,6 +1504,64 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
+    // AE3 diagnostic (PS2X_AE3_FNSET=1): every 2 s compare the set of guest functions called in that window with
+    // the previous window and list the ones that started (+) and stopped (-). Same output as the probe added to
+    // the reference build, for side-by-side comparison.
+    {
+        static const bool s_fnSet = []() { const char *e = std::getenv("PS2X_AE3_FNSET"); return e && e[0] == '1'; }();
+        if (s_fnSet && isCall) [[unlikely]]
+        {
+            static std::mutex s_fnMutex;
+            static std::unordered_map<uint32_t, uint32_t> s_current; // target -> a caller
+            static std::unordered_map<uint32_t, uint32_t> s_previous;
+            static auto s_last = std::chrono::steady_clock::now();
+            static const auto s_start = s_last;
+            std::lock_guard<std::mutex> lock(s_fnMutex);
+            s_current.emplace(targetPc, sourcePc);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_last >= std::chrono::seconds(2))
+            {
+                s_last = now;
+                const double t = std::chrono::duration<double>(now - s_start).count();
+                size_t started = 0, stopped = 0;
+                for (const auto &entry : s_current)
+                    if (s_previous.find(entry.first) == s_previous.end())
+                        ++started;
+                for (const auto &entry : s_previous)
+                    if (s_current.find(entry.first) == s_current.end())
+                        ++stopped;
+                if (started != 0 || stopped != 0)
+                {
+                    std::fprintf(stderr, "[fnset] t=%.0f total=%zu started=%zu stopped=%zu +:", t, s_current.size(),
+                                 started, stopped);
+                    size_t shown = 0;
+                    for (const auto &entry : s_current)
+                    {
+                        if (s_previous.find(entry.first) != s_previous.end())
+                            continue;
+                        if (shown++ >= 400)
+                            break;
+                        std::fprintf(stderr, " %06x<%06x", entry.first, entry.second);
+                    }
+                    std::fprintf(stderr, "\n[fnset] t=%.0f -:", t);
+                    shown = 0;
+                    for (const auto &entry : s_previous)
+                    {
+                        if (s_current.find(entry.first) != s_current.end())
+                            continue;
+                        if (shown++ >= 400)
+                            break;
+                        std::fprintf(stderr, " %06x<%06x", entry.first, entry.second);
+                    }
+                    std::fprintf(stderr, "\n");
+                    std::fflush(stderr);
+                }
+                s_previous.swap(s_current);
+                s_current.clear();
+            }
+        }
+    }
+
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
